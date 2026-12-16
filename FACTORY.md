@@ -1,0 +1,194 @@
+# FACTORY.md: team FPTUS
+
+How our factory is built, why, what it costs, and how it catches bad work. Another team
+should be able to stand it up from this file and `mandates/` alone.
+
+> Status: draft written before the submitted run. Sections marked **TO MEASURE** are filled
+> from the practice runs (15-18 Dec) and the submitted run (19 Dec).
+
+## 1. The idea in one paragraph
+
+One strong cloud model coordinates; open-weights models running on the team's own
+machines do most of the building; an independent cloud reviewer, on a different machine
+and a different model, checks every handoff. The seats talk only in the Band room, so every assignment, rejection and fix is in
+the room log. Heavy, slow commands (builds, test suites, container builds) can be pushed
+to a small compute grid made of the team's machines, so a local model generating tokens
+never competes with a check for the same CPU.
+
+## 2. Seats
+
+| Seat | Owns | Harness | Model | Runs on |
+|---|---|---|---|---|
+| coordinator | plan, split, dispatch, accept, final report | Claude Code | `claude-opus-5-5` (effort high) | Windows master PC (cloud model) |
+| builder | implement one scoped work item at a time, commit, hand off | OpenCode | `qwen4-35b-a3b` | Windows master PC, local GPU |
+| reviewer | independent check of every handoff, accept or reject with evidence | Claude Code | `claude-sonnet-5-5` (effort high) | team Mac, which also runs Docker and the event checks and serves no local model; the model is in the cloud |
+| builder-2 | small, fully specified items (build files, run instructions, packaging) | OpenCode | `qwen3.5-9b` | team laptop (MSI, RTX 4060 Laptop 8 GB), local GPU |
+
+Mandates: [`mandates/coordinator.md`](mandates/coordinator.md),
+[`mandates/builder.md`](mandates/builder.md), [`mandates/builder-2.md`](mandates/builder-2.md),
+[`mandates/reviewer.md`](mandates/reviewer.md). Both builders share one mandate text; only the
+`Model:` and `Provider:` lines differ. More builders are added the same way (`builder-3`, ...),
+and the coordinator splits work items between them.
+
+### Machines
+
+Five machines in three places, joined into one compute grid over encrypted peer-to-peer
+links (section 4.3). A model never generates on the machine that runs the checks.
+
+| Machine | Hardware | Seats | Grid role |
+|---|---|---|---|
+| Windows PC | i5-14600KF, 48 GB RAM, RTX 5060 Ti 16 GB | coordinator, builder | grid master |
+| MacBook Air | 10 cores, 32 GB unified memory | reviewer | worker; runs Docker and the event checks |
+| MSI laptop | 16 threads, 15.7 GB RAM, RTX 4060 Laptop 8 GB | builder-2 | worker |
+| second NVIDIA laptop | **TO MEASURE** when it joins | `builder-3` if its GPU has 8 GB or more (Ornith-1.5-9B, so the two small builders run different models), otherwise none | worker |
+| Lenovo laptop | no GPU | none: a CPU runs a 9B model at a few tokens per second, too slow for a seat | worker for builds and test runs |
+
+The Lenovo laptop exists so builders do not run long builds and test suites on the machine
+whose GPU is generating for them: a builder sends them to the grid, which places them on an
+idle worker, and posts the command, the machine, the exit code and the end of the output in
+the room.
+
+### Local model of the builder
+
+- Model: Qwen4-35B-A3B (mixture of experts, 35B total, about 3B active per token), the
+  community `GSQ-RCO IQ3_XXS` GGUF quantization plus its `ngram Q8_0` embedding table.
+- Provider: llama.cpp `llama-server` b13364, CUDA 13.5 (local), IQ3_XXS, alias `qwen4-35b-a3b`.
+- Hardware: Intel i5-14600KF, 48 GB DDR4, NVIDIA RTX 5060 Ti 16 GB. All 40 layers on the
+  GPU; the n-gram table is memory-mapped from an internal NVMe drive.
+- Server command (OpenAI-compatible endpoint on loopback only):
+
+  ```text
+  llama-server -m Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf -ngl 99 -fa on
+      -c 32768 --jinja --alias qwen4-35b-a3b --host 127.0.0.1 --port 8081
+      --spec-type draft-mtp --spec-draft-n-max 3
+  ```
+
+- Measured on this machine (16 Dec):
+
+  | Measure | Result |
+  |---|---|
+  | prompt processing, 2k tokens | about 2,150 tokens/s |
+  | generation, empty context | about 70 tokens/s |
+  | generation at 16k context | about 69 tokens/s |
+  | generation with MTP draft (code) | 133 tokens/s, 88% of drafted tokens accepted |
+  | generation with MTP draft (prose) | 98 tokens/s |
+  | 19,456-token prompt through the API | read in 11 s |
+  | VRAM, 32k context + MTP | 15.8 of 16.3 GB |
+  | VRAM, 64k context | 16.0 of 16.3 GB (too tight; we run 32k) |
+
+- OpenCode points at `http://127.0.0.1:8081/v1` as an OpenAI-compatible provider. In Band
+  Desktop, raise "Stop idle agents after" above its 600 s default, so a seat waiting for a
+  long review is not stopped.
+
+### Local model of builder-2
+
+A 9B open-weights model fits wholly in the laptop's 8 GB GPU, so nothing is offloaded to its
+15.7 GB of system RAM. Candidates, installed and measured by the laptop's owner with the
+`Model-9B` script (download, SHA256 check, benchmark, launcher):
+
+- **Qwen3.5-9B** (default), `Qwen3.5-9B-UD-Q4_K_XL.gguf` from `unsloth/Qwen3.5-9B-GGUF`
+  (5.56 GiB, Apache-2.0, 262k context, tool calling). Provider: llama.cpp `llama-server`
+  b13364 (local, CUDA 13.5), UD-Q4_K_XL, alias `qwen3.5-9b`, 32k context.
+- Ornith-1.5-9B, `Ornith-1.5-9B-Q4_K_M.gguf` from `ornith-ai/Ornith-1.5-9B-GGUF`
+  (5.38 GiB, MIT), alias `ornith-1.5-9b`; planned for `builder-3`.
+
+Hardware (measured through the grid, 16 Dec): NVIDIA RTX 4060 Laptop GPU 8 GB (driver
+610.78), 16 logical CPUs, 15.7 GB RAM. Speed and VRAM: **TO MEASURE**.
+
+## 3. Setup, step by step
+
+1. **Band Desktop**: create the seats above, each with its own seat identity; add all of
+   them to one room; check that `@handle` messages reach every seat and that each replies.
+2. **Result repository**: one empty Git repository, its absolute path given to every seat.
+   Each seat commits under its own Git name.
+3. **Local model**: download llama.cpp and the GGUF files, start `llama-server` as above,
+   point OpenCode at it.
+4. **Compute grid (optional, see 4.3)**: OxideSwarm 0.4.11 (open source,
+   <https://github.com/DuongNAD/OxideSwarm>). One machine runs the master
+   (`oxideswarm master --p2p`); the others join from a kit made with
+   `oxideswarm usb create --machines N --gpu`. The kit installs a per-user worker with
+   filesystem isolation (`--isolation fs`), joins over an encrypted peer-to-peer link
+   (relay when needed, so machines in different places work without port forwarding), and
+   each machine is approved with a 6-digit pairing code. A tray icon on Windows shows
+   whether the worker runs and lets its owner switch it off.
+5. **Before the submitted run**: every machine approved and online, every seat started,
+   saved or shared memory of every seat empty (Claude Code project memory and any global
+   `CLAUDE.md` / `AGENTS.md` cleared or moved into `mandates/`), the coordinator started in
+   the result repository's folder, not in any folder that carries notes from practice.
+
+## 4. Design choices and what they cost
+
+### 4.1 Cloud models judge, local models build
+
+Planning, splitting a specification and judging whether a handoff meets it is where a weak
+model loses the most. Writing code for one small, fully specified work item is where a
+local model is good enough and costs nothing per token. So cloud models plan and judge
+(coordinator and reviewer), and the local ones produce most of the code tokens.
+Cost: two cloud seats' tokens (see `usage.json`), plus electricity and the GPUs being busy.
+
+### 4.2 The reviewer is a strong cloud model on its own machine
+
+The reviewer is the factory's quality gate: a weak reviewer accepts work that misses an
+edge case of the specification, and the stage then fails the hidden checks. We first
+planned a local 9B model for it and dropped that: a cheap model is fine for writing a small,
+fully specified item, but not for deciding whether work meets a whole specification. So the
+reviewer runs Claude Sonnet, a different model from both the coordinator and the builder,
+which makes its review independent of their mistakes.
+
+Its harness runs on the team's Mac, which serves no local model. The event guide warns that
+a model generating on the machine that runs the checks makes checks fail on timing alone;
+here the checks run where nothing else generates. The event harness and Docker also run
+natively on macOS, where on Windows they would need WSL2. The reviewer builds and runs the
+committed revision from a clean checkout, not the builder's workspace.
+
+### 4.3 The compute grid is a tool, never a channel
+
+OxideSwarm only runs commands. It does not assign work and it does not carry handoffs:
+every assignment, result and rejection is a room message, so the room log and the Git
+history stay the whole record. A seat that runs something on the grid posts the command,
+the machine it ran on, the exit code and the tail of the output in the room.
+OxideSwarm's own planning features (plan files, leases, its verify gate and circuit
+breaker) are not used in the run, because its circuit breaker waits for a human, and in a
+dark-factory run no seat may wait for a human.
+
+### 4.4 No human in the loop
+
+The task the human dispatches for each stage is the only human input. No seat asks the
+human anything after dispatch. A seat that is blocked reports the blocker to the
+coordinator, and the coordinator records it with its evidence as the stage outcome.
+
+## 5. How the factory catches bad work
+
+- Every work item is handed off with the full task and requirements pasted in, the
+  committed revision, and the commands that prove it.
+- The reviewer rebuilds and runs that revision itself and rejects with the failing command
+  and its output. The fix comes back through the room as a new revision.
+- The coordinator accepts a work item only after the reviewer accepted it, and closes a
+  stage only after the reviewer ran the full check of that stage on the final revision.
+- Each stage folder is checked against all earlier stages' checks too, so a change that
+  breaks earlier behaviour is rejected.
+- A bad result we caught: **TO MEASURE** (filled from the practice runs).
+
+## 6. Measured time and spend
+
+| Run | Stages reached | Delivery time | Cloud tokens / cost | Local tokens / GPU time |
+|---|---|---|---|---|
+| practice | **TO MEASURE** | | | |
+| submitted run | **TO MEASURE** | | from `usage.json` | from `llama-server` logs |
+
+`usage.json` covers Claude Code seats only. Seats on OpenCode are reported here: model,
+tokens (from the `llama-server` timing logs), wall time, and the hardware above.
+
+## 7. What we tried and dropped
+
+- **Ollama** for the local models: heavier to install on teammates' machines and slower to
+  update than llama.cpp; replaced by `llama-server`.
+- **A local 9B model as reviewer** (Qwen3.5-9B on the 8 GB laptop): too weak a gate for
+  whole-specification review; the reviewer moved to Claude Sonnet on the Mac and the 9B
+  model to `builder-2`.
+- **Installing models through the compute grid**: the worker's sandbox may only write to the
+  laptop's system drive, which had 7.3 GB free; the laptop's owner runs the install script
+  instead, and it picks the drive with the most free space.
+- **64k context** for the builder: fits only with 0.3 GB of VRAM to spare; 32k with MTP
+  drafting is faster and stable.
+- **TO MEASURE**: anything else that failed in practice.

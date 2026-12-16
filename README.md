@@ -1,0 +1,66 @@
+# Team FPTUS: Dark Factory entry
+
+Track: **Exposure**. Starfield Labs × BAND Dark Factory Hackathon, December 2026.
+
+Our band builds the service from each stage's specification with no human in the loop after
+dispatch. A cloud model plans and a second cloud model reviews. Open-weights models running
+on the team's own GPUs write most of the code.
+
+## Team
+
+| Member | Owns |
+|---|---|
+| Nguyễn Anh Dương | the factory (seats, mandates, machines, compute grid), coordinator and builder seats |
+| **TO FILL** | |
+
+## The factory in one table
+
+| Seat | Harness | Model | Machine |
+|---|---|---|---|
+| coordinator | Claude Code | `claude-opus-5-5` | Windows PC (cloud model) |
+| builder | OpenCode | `qwen4-35b-a3b` (local, llama.cpp) | same Windows PC, RTX 5060 Ti 16 GB |
+| builder-2 | OpenCode | `qwen3.5-9b` (local, llama.cpp) | MSI laptop, RTX 4060 Laptop 8 GB |
+| reviewer | Claude Code | `claude-sonnet-5-5` | Mac; also runs Docker and the event checks |
+
+Every assignment, review and fix happens in the Band room with `@handle` messages. Long
+builds and test runs may go to a small compute grid of the team's machines
+([OxideSwarm](https://github.com/DuongNAD/OxideSwarm)), and the seat that ran them posts the
+result in the room. How it is set up, why, what it cost and how it catches bad work:
+[`FACTORY.md`](FACTORY.md).
+
+## How to read this repository
+
+| Path | What it is |
+|---|---|
+| [`FACTORY.md`](FACTORY.md) | the factory: seats, setup, design choices, costs, failure handling, what we dropped |
+| [`mandates/`](mandates/) | one file per seat, named after the seat; each starts with its harness, model and effort |
+| `room.json` | the whole Band room of the submitted run, downloaded unchanged |
+| `usage.json` | tokens per model for the Claude Code seats (`harness usage`); local seats are reported in `FACTORY.md` |
+| `stage-1/` … | one complete service per finished stage, each with its `Dockerfile`, `RUN.md` and source |
+
+Each stage folder is the previous one carried forward and widened to the next specification.
+To run one, follow its `RUN.md`; in short:
+
+```sh
+docker build -t fptus-stage-1 stage-1
+docker run --rm -p 8080:8080 fptus-stage-1
+```
+
+The exact port and any settings are in that stage's `RUN.md`.
+
+## Results
+
+| | |
+|---|---|
+| Stages completed | **TO FILL** after the submitted run |
+| Delivery time | **TO FILL** (first to last room message) |
+| Spend | see `usage.json` and section 6 of `FACTORY.md` |
+| Demo | **TO FILL** (URL) |
+| Video | **TO FILL** (URL) |
+
+## Rules we kept
+
+- The dispatched task is the only human input; no seat asks a human anything afterwards.
+- No code under `stage-N/` is written by hand; every commit comes from a seat.
+- Mandates are generic: they describe how the factory works, never this track.
+- Every seat started the submitted run with no saved or shared memory.
