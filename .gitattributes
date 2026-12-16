@@ -1,0 +1,6 @@
+# Every file keeps LF line endings on every machine, so shell scripts and
+# Dockerfiles written on Windows still run inside Linux containers.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
