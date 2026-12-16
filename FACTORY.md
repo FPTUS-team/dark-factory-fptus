@@ -41,10 +41,10 @@ links (section 4.3). A model never generates on the machine that runs the checks
 | MacBook Air | 10 cores, 32 GB unified memory | reviewer | worker; runs Docker and the event checks |
 | MSI laptop | 16 threads, 15.7 GB RAM, RTX 4060 Laptop 8 GB | builder-2 | worker |
 | second NVIDIA laptop | **TO MEASURE** when it joins | `builder-3` if its GPU has 8 GB or more (Ornith-1.5-9B, so the two small builders run different models), otherwise none | worker |
-| Lenovo laptop | no GPU | none: a CPU runs a 9B model at a few tokens per second, too slow for a seat | worker for builds and test runs |
+| Lenovo laptop | 16 threads, 15.3 GB RAM, AMD Radeon 780M integrated GPU (shares system RAM, about 3.6 GB usable) | none: an integrated GPU sharing 15 GB of RAM runs a 9B model too slowly for a seat | worker for builds and test runs (needs Docker for image builds) |
 
-The Lenovo laptop exists so builders do not run long builds and test suites on the machine
-whose GPU is generating for them: a builder sends them to the grid, which places them on an
+The Lenovo laptop (measured through the grid, 16 Dec) exists so builders do not run long
+builds and test suites on the machine whose GPU is generating for them: a builder sends them to the grid, which places them on an
 idle worker, and posts the command, the machine, the exit code and the end of the output in
 the room.
 
