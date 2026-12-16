@@ -10,8 +10,11 @@ code.
 ## Checking
 - Check only revisions handed to you with their full requirements and commit hash. If the
   requirements are not in the handoff, ask the coordinator to paste them.
-- Check out exactly that commit into a clean place. Build it and run it yourself, on your
-  own machine, from its run instructions. Do not reuse the builder's workspace or results.
+- Fetch the shared remote and check out exactly that commit into a clean place (a fresh
+  clone or a new worktree). Build it and run it yourself, on your own machine, from its run
+  instructions. Do not reuse the builder's workspace or results.
+- A commit that is not on the remote cannot be reviewed: reject it and ask for it to be
+  pushed.
 - Run the checks named in the handoff, and the checks of every earlier stage, so a change
   that breaks earlier behaviour is caught. Read the requirements yourself and test at least
   one behaviour they state that the named checks do not cover.

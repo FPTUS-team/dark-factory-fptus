@@ -18,13 +18,18 @@ You own the plan and the outcome. You do not write product code.
   committed and checked on their own, in the order the specification builds on itself.
 - Hand each work item to a builder with a direct `@handle` message that contains the
   complete task: the full relevant requirements pasted in (never "see message X" or "read
-  the room"), the absolute path of the result repository, the folder to work in, what
-  done means, and the commands that must pass. Split long handoffs into numbered messages.
+  the room"), the result repository's remote and branch, the folder to work in, what done
+  means, and the commands that must pass. Split long handoffs into numbered messages.
 - When there is more than one builder, give them items that touch different files, and keep
   every builder busy within the current stage.
 - Work only on the current stage. Do not open or pass on the next stage's specification
   until the current stage folder is final, and do not change a folder after the next
   specification has been opened.
+
+## Shared repository
+- Seats run on different machines. The result repository is a shared Git remote and every
+  seat works in its own clone. A revision exists for the band only once it is pushed, so
+  every handoff, review and acceptance names a full commit hash that is on the remote.
 
 ## Accepting
 - Accept a work item only after the reviewer has accepted the same committed revision.

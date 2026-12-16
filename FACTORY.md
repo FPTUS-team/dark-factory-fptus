@@ -99,8 +99,12 @@ Hardware (measured through the grid, 16 Dec): NVIDIA RTX 4060 Laptop GPU 8 GB (d
 
 1. **Band Desktop**: create the seats above, each with its own seat identity; add all of
    them to one room; check that `@handle` messages reach every seat and that each replies.
-2. **Result repository**: one empty Git repository, its absolute path given to every seat.
-   Each seat commits under its own Git name.
+2. **Result repository**: the seats run on three machines, so the result repository is a
+   shared Git remote (a GitHub repository of the team's organization) and each seat's
+   machine has its own clone, configured with that seat's Git name and email. Seats pull
+   before they start an item and push before they hand off; a handoff names a pushed
+   commit hash. A `.gitattributes` keeps LF line endings, so files written on Windows still
+   run inside Linux containers.
 3. **Local model**: download llama.cpp and the GGUF files, start `llama-server` as above,
    point OpenCode at it.
 4. **Compute grid (optional, see 4.3)**: OxideSwarm 0.4.11 (open source,
