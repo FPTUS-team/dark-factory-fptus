@@ -19,7 +19,7 @@ on the team's own GPUs write most of the code.
 |---|---|---|---|
 | coordinator | Claude Code | `claude-opus-5-5` | Windows PC (cloud model) |
 | builder | OpenCode | `qwen4-35b-a3b` (local, llama.cpp) | same Windows PC, RTX 5060 Ti 16 GB |
-| builder-2 | OpenCode | `qwen3.5-9b` (local, llama.cpp) | MSI laptop, RTX 4060 Laptop 8 GB |
+| builder-2 | OpenCode | `ornith-1.5-9b` (local, llama.cpp) | MSI laptop, RTX 4060 Laptop 8 GB |
 | reviewer | Claude Code | `claude-sonnet-5-5` | Mac; also runs Docker and the event checks |
 
 Every assignment, review and fix happens in the Band room with `@handle` messages. Long

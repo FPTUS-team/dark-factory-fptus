@@ -1,6 +1,6 @@
 Harness: OpenCode
-Model: qwen3.5-9b
-Provider: llama.cpp llama-server b13364 (local, RTX 4060 Laptop 8 GB), UD-Q4_K_XL
+Model: ornith-1.5-9b
+Provider: llama.cpp llama-server b13364 (local, RTX 4060 Laptop 8 GB), Q4_K_M
 
 # builder-2
 

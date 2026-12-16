@@ -22,7 +22,7 @@ never competes with a check for the same CPU.
 | coordinator | plan, split, dispatch, accept, final report | Claude Code | `claude-opus-5-5` (effort high) | Windows master PC (cloud model) |
 | builder | implement one scoped work item at a time, commit, hand off | OpenCode | `qwen4-35b-a3b` | Windows master PC, local GPU |
 | reviewer | independent check of every handoff, accept or reject with evidence | Claude Code | `claude-sonnet-5-5` (effort high) | team Mac, which also runs Docker and the event checks and serves no local model; the model is in the cloud |
-| builder-2 | small, fully specified items (build files, run instructions, packaging) | OpenCode | `qwen3.5-9b` | team laptop (MSI, RTX 4060 Laptop 8 GB), local GPU |
+| builder-2 | small, fully specified items (build files, run instructions, packaging) | OpenCode | `ornith-1.5-9b` | team laptop (MSI, RTX 4060 Laptop 8 GB), local GPU |
 
 Mandates: [`mandates/coordinator.md`](mandates/coordinator.md),
 [`mandates/builder.md`](mandates/builder.md), [`mandates/builder-2.md`](mandates/builder-2.md),
@@ -88,14 +88,22 @@ the worker advertises `feat:workspaces` and a Python test suite sent this way pa
 ### Local model of builder-2
 
 A 9B open-weights model fits wholly in the laptop's 8 GB GPU, so nothing is offloaded to its
-15.7 GB of system RAM. Candidates, installed and measured by the laptop's owner with the
-`Model-9B` script (download, SHA256 check, benchmark, launcher):
+15.7 GB of system RAM. Both candidates are installed and measured by the laptop's owner with
+the `Model-9B` script (download, SHA256 check, benchmark, launcher):
 
-- **Qwen3.5-9B** (default), `Qwen3.5-9B-UD-Q4_K_XL.gguf` from `unsloth/Qwen3.5-9B-GGUF`
-  (5.56 GiB, Apache-2.0, 262k context, tool calling). Provider: llama.cpp `llama-server`
-  b13364 (local, CUDA 13.5), UD-Q4_K_XL, alias `qwen3.5-9b`, 32k context.
-- Ornith-1.5-9B, `Ornith-1.5-9B-Q4_K_M.gguf` from `ornith-ai/Ornith-1.5-9B-GGUF`
-  (5.38 GiB, MIT), alias `ornith-1.5-9b`; planned for `builder-3`.
+- **Ornith-1.5-9B** (default), `Ornith-1.5-9B-Q4_K_M.gguf` from `ornith-ai/Ornith-1.5-9B-GGUF`
+  (5.38 GiB, MIT), alias `ornith-1.5-9b`. Provider: llama.cpp `llama-server` b13364 (local,
+  CUDA 13.5), Q4_K_M, 32k context. Chosen on 16 Dec because its model card reports about
+  twice the agentic coding score of Qwen3.5-9B at the same size (Terminal-Bench 2.1: 46.2
+  against 21.3; SWE-bench Verified: 70.6 against 53.2). Those are the publisher's numbers,
+  not ours: the toy practice run confirms the choice or reverts it.
+- Qwen3.5-9B (fallback), `Qwen3.5-9B-UD-Q4_K_XL.gguf` from `unsloth/Qwen3.5-9B-GGUF`
+  (5.56 GiB, Apache-2.0), alias `qwen3.5-9b`.
+
+Before a seat uses its model, a setup script installs a pinned OpenCode (1.19.6), writes a
+global OpenCode configuration outside every repository, and runs a smoke test: the model must
+read a file, write the sum of its numbers to another file and print it with a shell command.
+On the builder's machine this passed in 17 seconds (16 Dec).
 
 Hardware (measured through the grid, 16 Dec): NVIDIA RTX 4060 Laptop GPU 8 GB (driver
 610.78), 16 logical CPUs, 15.7 GB RAM. Speed and VRAM: **TO MEASURE**.
@@ -104,6 +112,12 @@ Hardware (measured through the grid, 16 Dec): NVIDIA RTX 4060 Laptop GPU 8 GB (d
 
 1. **Band Desktop**: create the seats above, each with its own seat identity; add all of
    them to one room; check that `@handle` messages reach every seat and that each replies.
+   Seats on other machines belong to teammates' Band accounts and join the room as approved
+   contacts. Each seat's instructions are its mandate file, linked with "Choose instructions
+   file" from the seat's own clone, with nothing typed beside it. Claude Code seats run in
+   Band's minimal credentials-only mode, so no global settings, skills or memory reach them.
+   Every machine sets "Human approval wait" to deny after 5 minutes: a permission request
+   nobody answers is refused and the seat works around it instead of stalling the factory.
 2. **Result repository**: the seats run on three machines, so the result repository is a
    shared Git remote (a GitHub repository of the team's organization) and each seat's
    machine has its own clone, configured with that seat's Git name and email. Seats pull
@@ -111,7 +125,9 @@ Hardware (measured through the grid, 16 Dec): NVIDIA RTX 4060 Laptop GPU 8 GB (d
    commit hash. A `.gitattributes` keeps LF line endings, so files written on Windows still
    run inside Linux containers.
 3. **Local model**: download llama.cpp and the GGUF files, start `llama-server` as above,
-   point OpenCode at it.
+   point OpenCode at it through a global configuration (not in the repository). OpenCode is
+   pinned to 1.19.6 with auto-update off, because later versions changed the configuration
+   format.
 4. **Compute grid (optional, see 4.3)**: OxideSwarm 0.4.11 (open source,
    <https://github.com/DuongNAD/OxideSwarm>). One machine runs the master
    (`oxideswarm master --p2p`); the others join from a kit made with
@@ -195,6 +211,10 @@ tokens (from the `llama-server` timing logs), wall time, and the hardware above.
 - **A local 9B model as reviewer** (Qwen3.5-9B on the 8 GB laptop): too weak a gate for
   whole-specification review; the reviewer moved to Claude Sonnet on the Mac and the 9B
   model to `builder-2`.
+- **A local model for the reviewer on the Mac** (Qwen4-35B-A3B in MLX, about 21 GB of the
+  Mac's 32 GB): the Mac runs the checks, and a model generating there competes with the
+  service under test for CPU and memory, so checks could fail on timing alone. The reviewer
+  stays a cloud model.
 - **Installing models through the compute grid**: the worker's sandbox may only write to the
   laptop's system drive, which had 7.3 GB free; the laptop's owner runs the install script
   instead, and it picks the drive with the most free space.
