@@ -114,8 +114,10 @@ Hardware (measured through the grid, 16 Dec): NVIDIA RTX 4060 Laptop GPU 8 GB (d
    them to one room; check that `@handle` messages reach every seat and that each replies.
    Seats on other machines belong to teammates' Band accounts and join the room as approved
    contacts. Each seat's instructions are its mandate file, linked with "Choose instructions
-   file" from the seat's own clone, with nothing typed beside it. Claude Code seats run in
-   Band's minimal credentials-only mode, so no global settings, skills or memory reach them.
+   file" from the seat's own clone, with nothing typed beside it. Claude Code seats use the
+   machine's Claude login, so Band's minimal mode (which needs an API key) is not used;
+   instead no global `CLAUDE.md` exists on those machines and each seat works in a fresh
+   clone, so no project memory carries over.
    Every machine sets "Human approval wait" to deny after 5 minutes: a permission request
    nobody answers is refused and the seat works around it instead of stalling the factory.
 2. **Result repository**: the seats run on three machines, so the result repository is a
