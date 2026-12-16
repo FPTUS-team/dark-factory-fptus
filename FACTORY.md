@@ -44,9 +44,14 @@ links (section 4.3). A model never generates on the machine that runs the checks
 | Lenovo laptop | 16 threads, 15.3 GB RAM, AMD Radeon 780M integrated GPU (shares system RAM, about 3.6 GB usable) | none: an integrated GPU sharing 15 GB of RAM runs a 9B model too slowly for a seat | worker for builds and test runs (needs Docker for image builds) |
 
 The Lenovo laptop (measured through the grid, 16 Dec) exists so builders do not run long
-builds and test suites on the machine whose GPU is generating for them: a builder sends them to the grid, which places them on an
-idle worker, and posts the command, the machine, the exit code and the end of the output in
-the room.
+test suites on the machine whose GPU is generating for them. Its worker runs with persistent
+workspaces and the user tag `test-runner`; a builder runs
+`oxideswarm submit --require-tag test-runner --workspace <name> --sync . --wait --command ...`,
+which copies only the changed files and runs the suite there. The tag matters: the Mac also
+offers workspaces, and an untagged task could land on the machine that runs the checks.
+Tasks run in an OS sandbox (`--isolation fs`), which cannot reach a container engine, so
+images are built on the builder's own machine and checked on the Mac. Tested on 16 Dec:
+the worker advertises `feat:workspaces` and a Python test suite sent this way passes.
 
 ### Local model of the builder
 

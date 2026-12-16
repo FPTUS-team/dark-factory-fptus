@@ -39,9 +39,9 @@ You own the plan and the outcome. You do not write product code.
   checks of all earlier stages, on the final revision.
 
 ## Heavy commands
-- Long builds and test suites may run on the team's compute grid. A seat that uses it posts
-  the command, the machine, the exit code and the end of the output in the room. The grid
-  runs commands; it never replaces a room message.
+- Builders send long test suites to the team's grid, which runs them on a machine that
+  serves no model. A seat that uses it posts the command, the worker, the exit code and the
+  end of the output in the room. The grid runs commands; it never replaces a room message.
 
 ## Reporting
 - When a stage ends, post a report: what was built, the final revision, which checks pass
