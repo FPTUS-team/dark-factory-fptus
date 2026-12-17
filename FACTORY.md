@@ -38,20 +38,25 @@ links (section 4.3). A model never generates on the machine that runs the checks
 | Machine | Hardware | Seats | Grid role |
 |---|---|---|---|
 | Windows PC | i5-14600KF, 48 GB RAM, RTX 5060 Ti 16 GB | coordinator, builder | grid master |
-| MacBook Air | 10 cores, 32 GB unified memory | reviewer | worker; runs Docker and the event checks |
+| MacBook Air | 10 cores, 32 GB unified memory | reviewer | worker tagged `test-runner`; runs Docker, the builders' test suites and the event checks |
 | MSI laptop | 16 threads, 15.7 GB RAM, RTX 4060 Laptop 8 GB | builder-2 | worker |
 | second NVIDIA laptop | **TO MEASURE** when it joins | `builder-3` if its GPU has 8 GB or more (Ornith-1.5-9B, so the two small builders run different models), otherwise none | worker |
-| Lenovo laptop | 16 threads, 15.3 GB RAM, AMD Radeon 780M integrated GPU (shares system RAM, about 3.6 GB usable) | none: an integrated GPU sharing 15 GB of RAM runs a 9B model too slowly for a seat | worker for builds and test runs (needs Docker for image builds) |
+| Lenovo laptop | 16 threads, 15.3 GB RAM, AMD Radeon 780M integrated GPU (shares system RAM, about 3.6 GB usable) | none: an integrated GPU sharing 15 GB of RAM runs a 9B model too slowly for a seat | records the video; its worker is switched off during the run |
 
-The Lenovo laptop (measured through the grid, 16 Dec) exists so builders do not run long
-test suites on the machine whose GPU is generating for them. Its worker runs with persistent
-workspaces and the user tag `test-runner`; a builder runs
-`oxideswarm submit --require-tag test-runner --workspace <name> --sync . --wait --command ...`,
-which copies only the changed files and runs the suite there. The tag matters: the Mac also
-offers workspaces, and an untagged task could land on the machine that runs the checks.
-Tasks run in an OS sandbox (`--isolation fs`), which cannot reach a container engine, so
-images are built on the builder's own machine and checked on the Mac. Tested on 16 Dec:
-the worker advertises `feat:workspaces` and a Python test suite sent this way passes.
+Builders do not run long test suites on the machine whose GPU is generating for them. They
+send them to the worker that carries the user tag `test-runner`:
+`oxideswarm submit --require-tag test-runner --workspace <name> --sync . --wait --command ...`
+copies only the changed files into a persistent workspace and runs the suite there.
+
+The Lenovo laptop first held that tag (16 Dec). On 17 Dec it moved to the Mac, because the
+Lenovo records the video and a test run would compete with the recording. A second reason
+came from a test through the grid on 17 Dec: the harness installs and starts on the Mac,
+but a task confined by `--isolation fs` is refused by Docker (`permission denied` on
+`docker.sock`), so no sandboxed worker can build an image. The Mac's worker is therefore
+switched to `--isolation off` with the `test-runner` tag by a script its owner runs
+(`Mac-Test-Runner-FPTUS.zip`, which also restores the sandbox). **TO CONFIRM:** a stage-1
+check sent to the Mac through the grid after the switch. Any enrolled machine can
+then run commands with the Mac user's rights; the grid has four approved machines.
 
 ### Local model of the builder
 
