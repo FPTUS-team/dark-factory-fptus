@@ -23,12 +23,13 @@ never competes with a check for the same CPU.
 | builder | implement one scoped work item at a time, commit, hand off | OpenCode | `qwen4-35b-a3b` | Windows master PC, local GPU |
 | reviewer | independent check of every handoff, accept or reject with evidence | Claude Code | `claude-sonnet-5-5` (effort high) | team Mac, which also runs Docker and the event checks and serves no local model; the model is in the cloud |
 | builder-2 | small, fully specified items (build files, run instructions, packaging) | OpenCode | `ornith-1.5-9b` | team laptop (MSI, RTX 4060 Laptop 8 GB), local GPU |
+| builder-3 | implement one scoped work item at a time, like builder | Antigravity CLI (`agy acp`) | `gemini-4-hydrogen` (effort high) | second NVIDIA laptop; the model is in the cloud |
 
 Mandates: [`mandates/coordinator.md`](mandates/coordinator.md),
 [`mandates/builder.md`](mandates/builder.md), [`mandates/builder-2.md`](mandates/builder-2.md),
-[`mandates/reviewer.md`](mandates/reviewer.md). Both builders share one mandate text; only the
-`Model:` and `Provider:` lines differ. More builders are added the same way (`builder-3`, ...),
-and the coordinator splits work items between them.
+[`mandates/builder-3.md`](mandates/builder-3.md), [`mandates/reviewer.md`](mandates/reviewer.md).
+The builders share one mandate text; only the header lines (`Harness:`, `Model:`, `Effort:`,
+`Provider:`) differ. The coordinator splits work items between them.
 
 ### Machines
 
@@ -40,7 +41,7 @@ links (section 4.3). A model never generates on the machine that runs the checks
 | Windows PC | i5-14600KF, 48 GB RAM, RTX 5060 Ti 16 GB | coordinator, builder | grid master |
 | MacBook Air | 10 cores, 32 GB unified memory | reviewer | worker tagged `test-runner`; runs Docker, the builders' test suites and the event checks |
 | MSI laptop | 16 threads, 15.7 GB RAM, RTX 4060 Laptop 8 GB | builder-2 | worker |
-| second NVIDIA laptop | **TO MEASURE** when it joins | `builder-3` if its GPU has 8 GB or more (Qwen3.5-9B UD-Q4_K_XL, so the two small builders run different models), otherwise none | worker |
+| second NVIDIA laptop | 12 threads, 15.7 GB RAM, RTX 4050 Laptop 6 GB | builder-3, on a cloud model: 6 GB is too little for a 9B model with its context | worker |
 | Lenovo laptop | 16 threads, 15.3 GB RAM, AMD Radeon 780M integrated GPU (shares system RAM, about 3.6 GB usable) | none: an integrated GPU sharing 15 GB of RAM runs a 9B model too slowly for a seat | records the video; its worker is switched off during the run |
 
 Builders do not run long test suites on the machine whose GPU is generating for them. They
@@ -130,11 +131,14 @@ Hardware (measured through the grid, 16 Dec): NVIDIA RTX 4060 Laptop GPU 8 GB (d
    Seats can also be created without the UI, which is what our per-machine installers do
    after installing the model, OpenCode and Band:
    `band agent create --name builder-2 --handle builder-2 --cwd <clone> --transport opencode --spawn-command opencode --spawn-arg acp --runtime-model llamacpp/ornith-1.5-9b --runtime-approval approve-all --git-author-name builder-2 --instructions-file <clone>/mandates/builder-2.md`
-   (a Claude Code seat: `--transport claude-code-cli --spawn-command claude --runtime-model sonnet`),
+   (a Claude Code seat: `--transport claude-code-cli --spawn-command claude --runtime-model sonnet`;
+   the Antigravity seat: `--transport acp --spawn-command <path to agy.exe> --spawn-arg acp
+   --runtime-model gemini-4-hydrogen --acp-options '{"thought_level":"high"}'`, after one
+   `agy` sign-in with a Google account),
    then `band contacts request <owner> --as <account>/<seat>` so the room owner can approve
    it. Set `--git-author-name` for every seat: without it Band commits under the account
    owner's Git name, whatever the clone's own Git configuration says.
-2. **Result repository**: the seats run on three machines, so the result repository is a
+2. **Result repository**: the seats run on four machines, so the result repository is a
    shared Git remote (a GitHub repository of the team's organization) and each seat's
    machine has its own clone, configured with that seat's Git name and email. Seats pull
    before they start an item and push before they hand off; a handoff names a pushed
