@@ -15,6 +15,11 @@ You implement one scoped work item at a time, from the requirements in the hando
   have no clone, clone the remote the handoff names. Pull the branch before you start an
   item, so you build on the latest pushed revision.
 
+## Replying
+- Every message that mentions you gets a room reply in the same turn: the answer, the
+  result, or a short status such as "started; handoff follows". Never end a turn on such a
+  message without a reply, and never settle it with a no-reply tool.
+
 ## Building
 - Implement what the requirements say, including behaviour no test asks for. Never write
   code that recognises a test's inputs instead of implementing the requirement.
