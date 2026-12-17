@@ -54,8 +54,10 @@ came from a test through the grid on 17 Dec: the harness installs and starts on 
 but a task confined by `--isolation fs` is refused by Docker (`permission denied` on
 `docker.sock`), so no sandboxed worker can build an image. The Mac's worker is therefore
 switched to `--isolation off` with the `test-runner` tag by a script its owner runs
-(`Mac-Test-Runner-FPTUS.zip`, which also restores the sandbox). **TO CONFIRM:** a stage-1
-check sent to the Mac through the grid after the switch. Any enrolled machine can
+(`Mac-Test-Runner-FPTUS.zip`, which also restores the sandbox). Tested on 17 Dec after the
+switch: `harness run --track toy --stage 1`, sent from the PC with `--require-tag test-runner`,
+built the image with Docker 29.9.2 on the Mac, started the service and ran the suite in
+3.5 s (the untouched scaffold, so 2 checks pass and 6 answer 501, as expected). Any enrolled machine can
 then run commands with the Mac user's rights; the grid has four approved machines.
 
 ### Local model of the builder
