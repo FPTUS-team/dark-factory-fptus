@@ -72,7 +72,7 @@ then run commands with the Mac user's rights; the grid has four approved machine
 
   ```text
   llama-server -m Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf -ngl 99 -fa on
-      -c 32768 --jinja --alias qwen4-35b-a3b --host 127.0.0.1 --port 8081
+      -c 65536 -ctk q8_0 -ctv q8_0 --jinja --alias qwen4-35b-a3b --host 127.0.0.1 --port 8081
       --spec-type draft-mtp --spec-draft-n-max 3
   ```
 
@@ -87,9 +87,15 @@ then run commands with the Mac user's rights; the grid has four approved machine
   | generation with MTP draft (prose) | 98 tokens/s |
   | 19,456-token prompt through the API | read in 11 s |
   | VRAM, 32k context + MTP | 15.8 of 16.3 GB |
-  | VRAM, 64k context | 16.0 of 16.3 GB (too tight; we run 32k) |
+  | VRAM, 64k context, 16-bit KV cache | 16.0 of 16.3 GB (too tight) |
+  | VRAM, 64k context, q8 KV cache + MTP (17 Dec) | 15.96 of 16.3 GB, 138 tokens/s on code: what we run |
 
-- OpenCode points at `http://127.0.0.1:8081/v1` as an OpenAI-compatible provider. In Band
+- Why 64k: in a 17 Dec connection test, a builder seat's start-up text (OpenCode's system
+  prompt and tools, Band's instructions, the mandate) already took 22.9k of a 32k context,
+  leaving about 10k for the spec and the code. A q8 KV cache halves the cache's memory, so
+  64k fits where 32k did before.
+- OpenCode points at `http://127.0.0.1:8081/v1` as an OpenAI-compatible provider, with the
+  model's context limit set to match the server. In Band
   Desktop, raise "Stop idle agents after" above its 600 s default, so a seat waiting for a
   long review is not stopped.
 
@@ -101,7 +107,9 @@ the `Model-9B` script (download, SHA256 check, benchmark, launcher):
 
 - **Ornith-1.5-9B** (default), `Ornith-1.5-9B-Q4_K_M.gguf` from `ornith-ai/Ornith-1.5-9B-GGUF`
   (5.38 GiB, MIT), alias `ornith-1.5-9b`. Provider: llama.cpp `llama-server` b13364 (local,
-  CUDA 13.5), Q4_K_M, 32k context. Chosen on 16 Dec because its model card reports about
+  CUDA 13.5), Q4_K_M, KV cache q8; context measured on the laptop (the upgrade script tries
+  64k, then 48k, and keeps the largest that leaves 300 MB of VRAM free; **TO MEASURE**: the
+  result). Chosen on 16 Dec because its model card reports about
   twice the agentic coding score of Qwen3.5-9B at the same size (Terminal-Bench 2.1: 46.2
   against 21.3; SWE-bench Verified: 70.6 against 53.2). Those are the publisher's numbers,
   not ours: the toy practice run confirms the choice or reverts it.
@@ -241,6 +249,7 @@ tokens (from the `llama-server` timing logs), wall time, and the hardware above.
 - **Installing models through the compute grid**: the worker's sandbox may only write to the
   laptop's system drive, which had 7.3 GB free; the laptop's owner runs the install script
   instead, and it picks the drive with the most free space.
-- **64k context** for the builder: fits only with 0.3 GB of VRAM to spare; 32k with MTP
-  drafting is faster and stable.
+- **64k context with a 16-bit KV cache** for the builder: fits only with 0.3 GB of VRAM to
+  spare. 32k was too small instead (see the builder's model section), so we kept 64k and
+  moved the KV cache to q8.
 - **TO MEASURE**: anything else that failed in practice.
