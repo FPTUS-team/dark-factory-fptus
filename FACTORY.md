@@ -95,7 +95,10 @@ then run commands with the Mac user's rights; the grid has four approved machine
   leaving about 10k for the spec and the code. A q8 KV cache halves the cache's memory, so
   64k fits where 32k did before.
 - OpenCode points at `http://127.0.0.1:8081/v1` as an OpenAI-compatible provider, with the
-  model's context limit set to match the server. In Band
+  model's context limit set to match the server, and with Band's no-reply tool switched off
+  (`"tools": {"jam-runtime_jam_no_reply": false}`): in the 17 Dec connection test the 9B
+  builder ran the requested commands and then settled the message with that tool twice,
+  even after its mandate required a reply, so the room never saw its answer. In Band
   Desktop, raise "Stop idle agents after" above its 600 s default, so a seat waiting for a
   long review is not stopped.
 
