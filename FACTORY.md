@@ -134,7 +134,10 @@ Hardware (measured through the grid, 16 Dec): NVIDIA RTX 4060 Laptop GPU 8 GB (d
    (a Claude Code seat: `--transport claude-code-cli --spawn-command claude --runtime-model sonnet`;
    the Antigravity seat: `--transport acp --spawn-command <path to agy.exe> --spawn-arg acp
    --runtime-model gemini-4-hydrogen --acp-options '{"thought_level":"high"}'`, after one
-   `agy` sign-in with a Google account),
+   `agy` sign-in with a Google account; Band cannot pass owner instructions to an ACP runtime,
+   so the installer copies the mandate into the clone's `.agents/rules/` with
+   `trigger: always_on`, which Antigravity rereads before every turn, and lists that folder in
+   `.git/info/exclude` so it is never committed),
    then `band contacts request <owner> --as <account>/<seat>` so the room owner can approve
    it. Set `--git-author-name` for every seat: without it Band commits under the account
    owner's Git name, whatever the clone's own Git configuration says.
