@@ -40,7 +40,7 @@ links (section 4.3). A model never generates on the machine that runs the checks
 | Windows PC | i5-14600KF, 48 GB RAM, RTX 5060 Ti 16 GB | coordinator, builder | grid master |
 | MacBook Air | 10 cores, 32 GB unified memory | reviewer | worker tagged `test-runner`; runs Docker, the builders' test suites and the event checks |
 | MSI laptop | 16 threads, 15.7 GB RAM, RTX 4060 Laptop 8 GB | builder-2 | worker |
-| second NVIDIA laptop | **TO MEASURE** when it joins | `builder-3` if its GPU has 8 GB or more (Ornith-1.5-9B, so the two small builders run different models), otherwise none | worker |
+| second NVIDIA laptop | **TO MEASURE** when it joins | `builder-3` if its GPU has 8 GB or more (Qwen3.5-9B UD-Q4_K_XL, so the two small builders run different models), otherwise none | worker |
 | Lenovo laptop | 16 threads, 15.3 GB RAM, AMD Radeon 780M integrated GPU (shares system RAM, about 3.6 GB usable) | none: an integrated GPU sharing 15 GB of RAM runs a 9B model too slowly for a seat | records the video; its worker is switched off during the run |
 
 Builders do not run long test suites on the machine whose GPU is generating for them. They
@@ -127,6 +127,13 @@ Hardware (measured through the grid, 16 Dec): NVIDIA RTX 4060 Laptop GPU 8 GB (d
    clone, so no project memory carries over.
    Every machine sets "Human approval wait" to deny after 5 minutes: a permission request
    nobody answers is refused and the seat works around it instead of stalling the factory.
+   Seats can also be created without the UI, which is what our per-machine installers do
+   after installing the model, OpenCode and Band:
+   `band agent create --name builder-2 --handle builder-2 --cwd <clone> --transport opencode --spawn-command opencode --spawn-arg acp --runtime-model llamacpp/ornith-1.5-9b --runtime-approval approve-all --git-author-name builder-2 --instructions-file <clone>/mandates/builder-2.md`
+   (a Claude Code seat: `--transport claude-code-cli --spawn-command claude --runtime-model sonnet`),
+   then `band contacts request <owner> --as <account>/<seat>` so the room owner can approve
+   it. Set `--git-author-name` for every seat: without it Band commits under the account
+   owner's Git name, whatever the clone's own Git configuration says.
 2. **Result repository**: the seats run on three machines, so the result repository is a
    shared Git remote (a GitHub repository of the team's organization) and each seat's
    machine has its own clone, configured with that seat's Git name and email. Seats pull
