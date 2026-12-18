@@ -3,8 +3,8 @@
 Track: **Exposure**. Starfield Labs × BAND Dark Factory Hackathon, December 2026.
 
 Our band builds the service from each stage's specification with no human in the loop after
-dispatch. A cloud model plans and a second cloud model reviews. Open-weights models running
-on the team's own GPUs write most of the code.
+dispatch. Claude Opus plans, three builders on Gemini write the code in parallel on three
+machines, and Claude Sonnet reviews every handoff on the machine that runs the checks.
 
 ## Team
 
@@ -17,11 +17,14 @@ on the team's own GPUs write most of the code.
 
 | Seat | Harness | Model | Machine |
 |---|---|---|---|
-| coordinator | Claude Code | `claude-opus-5-5` | Windows PC (cloud model) |
-| builder | OpenCode | `qwen4-35b-a3b` (local, llama.cpp) | same Windows PC, RTX 5060 Ti 16 GB |
-| builder-2 | OpenCode | `ornith-1.5-9b` (local, llama.cpp) | MSI laptop, RTX 4060 Laptop 8 GB |
-| builder-3 | Antigravity CLI | `gemini-4-hydrogen` (effort high) | second NVIDIA laptop (cloud model) |
-| reviewer | Claude Code | `claude-sonnet-5-5` | Mac; also runs Docker and the event checks |
+| coordinator | Claude Code | `claude-opus-5-5` (effort high) | Windows PC |
+| builder | Antigravity CLI | `gemini-4-hydrogen` (effort high) | Windows PC |
+| builder-2 | Antigravity CLI | `gemini-4-hydrogen` (effort high) | Dell Windows machine |
+| builder-3 | Antigravity CLI | `gemini-4-hydrogen` (effort high) | MacBook Air |
+| reviewer | Claude Code | `claude-sonnet-5-5` (effort high) | MacBook Air; also runs Docker and the event checks |
+
+All five are cloud models. We first ran open-weights models on our own GPUs as builders;
+what that cost and why we dropped it is in section 7 of [`FACTORY.md`](FACTORY.md).
 
 Every assignment, review and fix happens in the Band room with `@handle` messages. Long
 builds and test runs may go to a small compute grid of the team's machines
@@ -36,7 +39,7 @@ result in the room. How it is set up, why, what it cost and how it catches bad w
 | [`FACTORY.md`](FACTORY.md) | the factory: seats, setup, design choices, costs, failure handling, what we dropped |
 | [`mandates/`](mandates/) | one file per seat, named after the seat; each starts with its harness, model and effort |
 | `room.json` | the whole Band room of the submitted run, downloaded unchanged |
-| `usage.json` | tokens per model for the Claude Code seats (`harness usage`); local seats are reported in `FACTORY.md` |
+| `usage.json` | tokens per model for the Claude Code seats (`harness usage`); the Antigravity seats are reported in `FACTORY.md` |
 | `stage-1/` … | one complete service per finished stage, each with its `Dockerfile`, `RUN.md` and source |
 
 Each stage folder is the previous one carried forward and widened to the next specification.
