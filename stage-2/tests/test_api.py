@@ -1,4 +1,4 @@
-"""Black-box HTTP API conformance suite for Exposure Stage 1.
+"""Black-box HTTP API conformance suite for Exposure Stage 2.
 
 Runs only when ``BASE_URL`` is set in the environment (e.g.
 ``BASE_URL=http://127.0.0.1:8080``). Uses only the Python standard library.
@@ -142,13 +142,56 @@ class ExposureStage1ApiTests(unittest.TestCase):
         version: str,
         day: int,
         *,
+        ecosystem: str | None = None,
         token: str = FEED_TOKEN,
+        key: str | None = None,
+    ) -> tuple[int, dict | list | None, bytes]:
+        body: dict = {"package": package, "version": version, "day": day}
+        if ecosystem is not None:
+            body["ecosystem"] = ecosystem
+        return raw_http(
+            "POST",
+            "/releases",
+            body=body,
+            token=token,
+            key=key,
+        )
+
+    def yank(
+        self,
+        package: str,
+        version: str,
+        day: int,
+        *,
+        ecosystem: str | None = None,
+        token: str = FEED_TOKEN,
+        key: str | None = None,
+    ) -> tuple[int, dict | list | None, bytes]:
+        body: dict = {"package": package, "version": version, "day": day}
+        if ecosystem is not None:
+            body["ecosystem"] = ecosystem
+        return raw_http(
+            "POST",
+            "/yanks",
+            body=body,
+            token=token,
+            key=key,
+        )
+
+    def freeze(
+        self,
+        deployment_id: str,
+        frm: int,
+        until: int,
+        day: int,
+        *,
+        token: str = OPS_TOKEN,
         key: str | None = None,
     ) -> tuple[int, dict | list | None, bytes]:
         return raw_http(
             "POST",
-            "/releases",
-            body={"package": package, "version": version, "day": day},
+            "/freezes",
+            body={"deployment_id": deployment_id, "from": frm, "until": until, "day": day},
             token=token,
             key=key,
         )
@@ -162,20 +205,24 @@ class ExposureStage1ApiTests(unittest.TestCase):
         likelihood: int,
         day: int,
         *,
+        ecosystem: str | None = None,
         token: str = FEED_TOKEN,
         key: str | None = None,
     ) -> tuple[int, dict | list | None, bytes]:
+        body: dict = {
+            "advisory_id": advisory_id,
+            "package": package,
+            "ranges": ranges,
+            "severity": severity,
+            "likelihood": likelihood,
+            "day": day,
+        }
+        if ecosystem is not None:
+            body["ecosystem"] = ecosystem
         return raw_http(
             "POST",
             "/advisories",
-            body={
-                "advisory_id": advisory_id,
-                "package": package,
-                "ranges": ranges,
-                "severity": severity,
-                "likelihood": likelihood,
-                "day": day,
-            },
+            body=body,
             token=token,
             key=key,
         )
@@ -916,13 +963,17 @@ class ExposureStage1ApiTests(unittest.TestCase):
         upgrades = data["plan"]["upgrades"]
         self.assertEqual(len(upgrades), 1)
         self.assertEqual(upgrades[0]["deployment_id"], "d2")
+        self.assertEqual(upgrades[0]["ecosystem"], "plain")
         self.assertEqual(upgrades[0]["package"], "libz")
         self.assertIn(upgrades[0]["version"], ["1.2.0", "1.10.0"])
 
         # Plan does not change what deployment runs
         st, dep, _ = raw_http("GET", "/deployments/d2", token=OPS_TOKEN)
         self.assertEqual(st, 200)
-        self.assertEqual(dep["deployment"]["packages"], [{"package": "libz", "version": "1.0.0"}])
+        self.assertEqual(
+            dep["deployment"]["packages"],
+            [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}],
+        )
 
         # Day 7 (7 % 7 == 0): both d1 and d2 in window. Rule 4: slots=5 with 2 closable -> 2 upgrades
         st, data, _ = self.plan(7, 5)
@@ -1060,6 +1111,260 @@ class ExposureStage1ApiTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(s["day"], 5)
         self.assertEqual(s["open_exposures"], 1)
+
+    # ------------------------------------------------------------------
+    # 8. Stage 2: ecosystems, same-version, yanks, freezes, slot sharing, dashboard
+    # ------------------------------------------------------------------
+    def test_ecosystems_same_version_and_filter(self) -> None:
+        # Unknown ecosystem -> 422
+        st, data, _ = self.release("libz", "1.0.0", 0, ecosystem="pip")
+        self.assert_error(st, data, 422, "validation_failed")
+        st, data, _ = self.advisory(
+            "A-bad", "libz", [{"introduced": "1.0.0", "fixed": "2.0.0"}], 50, 100, 0, ecosystem="pip"
+        )
+        self.assert_error(st, data, 422, "validation_failed")
+        st, data, _ = self.scan("d1", [{"ecosystem": "pip", "package": "libz", "version": "1.0.0"}], 0)
+        self.assert_error(st, data, 422, "validation_failed")
+
+        # Default ecosystem is plain
+        st, rel, _ = self.release("libz", "1.0.0", 0)
+        self.assertEqual(st, 201)
+        self.assertEqual(rel["release"]["ecosystem"], "plain")
+
+        # Same package name in wren and crane coexist independently
+        self.assertEqual(self.release("libz", "2.0.0-rc.1", 0, ecosystem="wren")[0], 201)
+        self.assertEqual(self.release("libz", "2.0.0", 0, ecosystem="wren")[0], 201)
+        self.assertEqual(self.release("libz", "1.0~rc1-1", 0, ecosystem="crane")[0], 201)
+        self.assertEqual(self.release("libz", "1.0-1", 0, ecosystem="crane")[0], 201)
+        self.assertEqual(self.release("libz", "9.0", 0, ecosystem="heron")[0], 201)
+        self.assertEqual(self.release("libz", "1!0.1", 0, ecosystem="heron")[0], 201)
+
+        # Same version written differently -> 409 already_released (heron, wren)
+        self.assertEqual(self.release("libh", "2.0", 0, ecosystem="heron")[0], 201)
+        st, data, _ = self.release("libh", "2.0.0", 0, ecosystem="heron")
+        self.assert_error(st, data, 409, "already_released")
+        self.assertEqual(self.release("libw", "1.0.0+a", 0, ecosystem="wren")[0], 201)
+        st, data, _ = self.release("libw", "1.0.0+b", 0, ecosystem="wren")
+        self.assert_error(st, data, 409, "already_released")
+
+        # Range order uses ecosystem order
+        st, data, _ = self.advisory(
+            "A-heron-bad", "libz", [{"introduced": "1!0.1", "fixed": "9.0"}], 50, 100, 0, ecosystem="heron"
+        )
+        self.assert_error(st, data, 422, "validation_failed")
+        st, data, _ = self.advisory(
+            "A-wren-bad", "libz", [{"introduced": "2.0.0", "fixed": "2.0.0-rc.1"}], 50, 100, 0, ecosystem="wren"
+        )
+        self.assert_error(st, data, 422, "validation_failed")
+
+        # Advisories across ecosystems
+        self.assertEqual(
+            self.advisory(
+                "A-wren", "libz", [{"introduced": "1.0.0", "fixed": "2.0.0"}], 50, 100, 0, ecosystem="wren"
+            )[0],
+            201,
+        )
+        self.assertEqual(
+            self.advisory(
+                "A-crane", "libz", [{"introduced": "1.0~rc1-1", "fixed": "1.0-1"}], 50, 100, 0, ecosystem="crane"
+            )[0],
+            201,
+        )
+        self.assertEqual(
+            self.advisory(
+                "A-heron", "libh", [{"introduced": "1.0", "fixed": "3.0"}], 90, 100, 0, ecosystem="heron"
+            )[0],
+            201,
+        )
+
+        # Scan with heron "2.0.0" (matching released "2.0") keeps text "2.0.0", sorted by (eco, pkg)
+        st, dep_resp, _ = self.scan(
+            "d1",
+            [
+                {"ecosystem": "wren", "package": "libz", "version": "2.0.0-rc.1"},
+                {"package": "libz", "version": "1.0.0"},
+                {"ecosystem": "heron", "package": "libh", "version": "2.0.0"},
+                {"ecosystem": "crane", "package": "libz", "version": "1.0~rc1-1"},
+            ],
+            1,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(
+            [(p["ecosystem"], p["package"], p["version"]) for p in dep_resp["deployment"]["packages"]],
+            [
+                ("crane", "libz", "1.0~rc1-1"),
+                ("heron", "libh", "2.0.0"),
+                ("plain", "libz", "1.0.0"),
+                ("wren", "libz", "2.0.0-rc.1"),
+            ],
+        )
+
+        # Rescanning heron "0!2" keeps same opened_day and fix_by, updates version text
+        self.assertEqual(
+            self.scan("d1", [{"ecosystem": "heron", "package": "libh", "version": "0!2"}], 4)[0],
+            200,
+        )
+        st, data, _ = raw_http("GET", "/exposures?ecosystem=heron", token=OPS_TOKEN)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(data["exposures"]), 1)
+        exp_h = data["exposures"][0]
+        self.assertEqual(exp_h["ecosystem"], "heron")
+        self.assertEqual(exp_h["package"], "libh")
+        self.assertEqual(exp_h["version"], "0!2")
+        self.assertEqual(exp_h["opened_day"], 1)
+        self.assertEqual(exp_h["fix_by"], 8)
+
+        # Ecosystem query filter and invalid values
+        st, data, _ = raw_http("GET", "/exposures?ecosystem=wren", token=OPS_TOKEN)
+        self.assertEqual(st, 200)
+        self.assertEqual([e["advisory_id"] for e in data["exposures"]], ["A-wren"])
+        for bad in ("pip", ""):
+            q = urllib.parse.urlencode({"ecosystem": bad})
+            st, data, _ = raw_http("GET", f"/exposures?{q}", token=OPS_TOKEN)
+            self.assert_error(st, data, 422, "validation_failed")
+
+    def test_yanks_and_planner_skips_yanked(self) -> None:
+        self.assertEqual(self.release("libz", "1.0", 0, ecosystem="heron")[0], 201)
+        self.assertEqual(self.release("libz", "2.0", 0, ecosystem="heron")[0], 201)
+        self.assertEqual(self.release("libz", "3.0", 0, ecosystem="heron")[0], 201)
+
+        # Auth/role checks
+        st, data, _ = raw_http(
+            "POST", "/yanks", body={"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 1}, send_key=False
+        )
+        self.assert_error(st, data, 401, "unauthenticated")
+        st, data, _ = self.yank("libz", "2.0", 1, ecosystem="heron", token=OPS_TOKEN)
+        self.assert_error(st, data, 403, "forbidden")
+
+        # Unknown release -> 409
+        st, data, _ = self.yank("libz", "9.9", 1, ecosystem="heron")
+        self.assert_error(st, data, 409, "unknown_release")
+
+        # Yank by equivalent version "2.0.0" returns released text "2.0" and supports idempotency
+        k = self.fresh_key()
+        st, y1, _ = self.yank("libz", "2.0.0", 2, ecosystem="heron", key=k)
+        self.assertEqual(st, 200)
+        self.assertEqual(y1, {"yank": {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 2}})
+        st, y2, _ = self.yank("libz", "2.0.0", 2, ecosystem="heron", key=k)
+        self.assertEqual(st, 200)
+        self.assertEqual(y2, y1)
+
+        # Already yanked with another equivalent text -> 409
+        st, data, _ = self.yank("libz", "0!2", 3, ecosystem="heron")
+        self.assert_error(st, data, 409, "already_yanked")
+
+        # Scan may still report yanked release
+        self.assertEqual(
+            self.scan("d1", [{"ecosystem": "heron", "package": "libz", "version": "2.0.0"}], 3)[0],
+            200,
+        )
+        self.assertEqual(
+            self.advisory("A1", "libz", [{"introduced": "1.0", "fixed": "2.0"}], 80, 100, 3, ecosystem="heron")[0],
+            201,
+        )
+        self.assertEqual(
+            self.scan("d1", [{"ecosystem": "heron", "package": "libz", "version": "1.0"}], 7)[0],
+            200,
+        )
+        # Day 7: d1 is in window [0, 3]; 2.0 is yanked so planner must skip 2.0 and pick 3.0
+        st, p, _ = self.plan(7, 2)
+        self.assertEqual(st, 201)
+        self.assertEqual(
+            p["plan"]["upgrades"],
+            [{"deployment_id": "d1", "ecosystem": "heron", "package": "libz", "version": "3.0"}],
+        )
+
+    def test_freezes_and_planner_excludes_frozen(self) -> None:
+        self.assertEqual(self.release("libz", "1.0.0", 0)[0], 201)
+        self.assertEqual(self.release("libz", "2.0.0", 0)[0], 201)
+        self.assertEqual(self.advisory("A1", "libz", [{"introduced": "1.0.0", "fixed": "2.0.0"}], 80, 100, 0)[0], 201)
+        self.assertEqual(self.scan("d1", [{"package": "libz", "version": "1.0.0"}], 0)[0], 200)
+        self.assertEqual(self.scan("d2", [{"package": "libz", "version": "1.0.0"}], 0)[0], 200)
+
+        # Validation errors
+        st, data, _ = self.freeze("d1", 4, 6, 5)
+        self.assert_error(st, data, 422, "validation_failed")
+        st, data, _ = self.freeze("d1", 7, 6, 5)
+        self.assert_error(st, data, 422, "validation_failed")
+
+        # Team t2 cannot freeze t1's deployment d1 -> 404
+        st, data, _ = self.freeze("d1", 7, 7, 5, token=T2_TOKEN)
+        self.assert_error(st, data, 404, "not_found")
+        st, data, _ = self.freeze("nope", 7, 7, 5, token=OPS_TOKEN)
+        self.assert_error(st, data, 404, "not_found")
+
+        # Team t1 freezes own d1 for day 7
+        k = self.fresh_key()
+        st, f1, _ = self.freeze("d1", 7, 7, 5, token=T1_TOKEN, key=k)
+        self.assertEqual(st, 201)
+        self.assertEqual(f1, {"freeze": {"deployment_id": "d1", "from": 7, "until": 7, "day": 5}})
+        st, f2, _ = self.freeze("d1", 7, 7, 5, token=T1_TOKEN, key=k)
+        self.assertEqual(st, 201)
+        self.assertEqual(f2, f1)
+
+        # Day 7: both d1 and d2 are in window, but d1 is frozen -> only d2 upgraded
+        st, p, _ = self.plan(7, 5)
+        self.assertEqual(st, 201)
+        self.assertEqual(
+            p["plan"]["upgrades"],
+            [{"deployment_id": "d2", "ecosystem": "plain", "package": "libz", "version": "2.0.0"}],
+        )
+
+        # Day 14: freeze expired -> d1 is eligible and upgraded
+        st, p14, _ = self.plan(14, 5)
+        self.assertEqual(st, 201)
+        self.assertEqual(
+            p14["plan"]["upgrades"],
+            [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "2.0.0"}],
+        )
+
+    def test_plan_slot_sharing_crane_and_plain(self) -> None:
+        # Three deployments all open on day 0
+        reset = default_reset_body()
+        reset["deployments"].append({
+            "deployment_id": "d3",
+            "team_id": "t1",
+            "criticality": 4,
+            "windows": [0],
+        })
+        st, _, _ = raw_http("POST", "/_test/reset", body=reset, send_key=False)
+        self.assertEqual(st, 204)
+
+        self.assertEqual(self.release("libz", "1.0-1", 0, ecosystem="crane")[0], 201)
+        self.assertEqual(self.release("libz", "1.0-2", 0, ecosystem="crane")[0], 201)
+        self.assertEqual(self.advisory("A-c", "libz", [{"introduced": "1.0-0", "fixed": "1.0-2"}], 80, 100, 0, ecosystem="crane")[0], 201)
+        for did in ("d1", "d2", "d3"):
+            self.assertEqual(
+                self.scan(did, [{"ecosystem": "crane", "package": "libz", "version": "1.0-1"}], 0)[0],
+                200,
+            )
+
+        # All 3 crane upgrades to 1.0-2 share 1 slot, so slots=1 upgrades all three!
+        st, p, _ = self.plan(0, 1)
+        self.assertEqual(st, 201)
+        upgrades = p["plan"]["upgrades"]
+        self.assertEqual(len(upgrades), 3)
+        self.assertEqual({u["deployment_id"] for u in upgrades}, {"d1", "d2", "d3"})
+        self.assertTrue(all(u["ecosystem"] == "crane" and u["version"] == "1.0-2" for u in upgrades))
+
+    def test_dashboard_served_without_auth(self) -> None:
+        st, _, raw = raw_http("GET", "/dashboard", send_key=False)
+        self.assertEqual(st, 200)
+        html = raw.decode("utf-8")
+        for testid in (
+            "dashboard-token",
+            "dashboard-open",
+            "dashboard-refresh",
+            "dashboard-error",
+            "summary-day",
+            "summary-open-exposures",
+            "summary-overdue",
+            "summary-exploited-open",
+            "summary-risk",
+            "exposures-ecosystem",
+            "exposures",
+        ):
+            self.assertIn(f'data-testid="{testid}"', html)
 
 
 if __name__ == "__main__":

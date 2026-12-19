@@ -1,7 +1,9 @@
-"""Version parsing, range matching, and shared validation helpers for Exposure Stage 1."""
+"""Version parsing, range matching, and shared validation helpers for Exposure Stage 2."""
 
 from functools import lru_cache
 import re
+
+from app import versions
 
 VERSION_RE = re.compile(r"\A(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z")
 PACKAGE_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,63}\Z")
@@ -10,7 +12,7 @@ ASCII_DIGITS_RE = re.compile(r"\A[0-9]+\Z")
 
 
 def parse_version(text) -> tuple[int, int, int]:
-    """Parse a MAJOR.MINOR.PATCH string per spec section 3 or raise ValueError."""
+    """Parse a plain MAJOR.MINOR.PATCH string or raise ValueError."""
     if type(text) is not str:
         raise ValueError("version must be a string")
     match = VERSION_RE.match(text)
@@ -21,19 +23,13 @@ def parse_version(text) -> tuple[int, int, int]:
 
 @lru_cache(maxsize=8192)
 def vkey(text: str) -> tuple[int, int, int]:
-    """Return comparable (major, minor, patch) tuple for a version string."""
+    """Return comparable (major, minor, patch) tuple for a plain version string."""
     return parse_version(text)
 
 
-def in_ranges(version: str, ranges: list[dict]) -> bool:
-    """Return True if version falls inside at least one range per spec section 3."""
-    v = vkey(version)
-    for r in ranges:
-        intro = r["introduced"]
-        fixed = r["fixed"]
-        if (intro is None or v >= vkey(intro)) and (fixed is None or v < vkey(fixed)):
-            return True
-    return False
+def in_ranges(version: str, ranges: list[dict], ecosystem: str = "plain") -> bool:
+    """Return True if version falls inside at least one range in ecosystem."""
+    return versions.in_ranges(ecosystem, version, ranges)
 
 
 def fail(message: str = "validation_failed"):
@@ -86,6 +82,13 @@ def require_dict_keys(obj, required: set[str], optional: set[str] = frozenset(),
     return obj
 
 
+def require_ecosystem(val, field: str = "ecosystem") -> str:
+    """Validate ecosystem name against versions.ECOSYSTEMS."""
+    if type(val) is not str or val not in versions.ECOSYSTEMS:
+        raise fail(f"invalid {field}")
+    return val
+
+
 def require_package(val, field: str = "package") -> str:
     """Validate package name against spec section 3."""
     if not is_valid_package(val):
@@ -100,10 +103,10 @@ def require_id(val, field: str = "id") -> str:
     return val
 
 
-def require_version(val, field: str = "version") -> str:
-    """Validate version string and return it, or raise 422."""
+def require_version(val, eco: str = "plain", field: str = "version") -> str:
+    """Validate version string in eco and return it, or raise 422."""
     try:
-        parse_version(val)
+        versions.parse(eco, val)
     except ValueError as exc:
         raise fail(f"invalid {field}: {exc}") from exc
     return val
