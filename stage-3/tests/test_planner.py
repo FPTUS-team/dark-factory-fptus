@@ -797,6 +797,70 @@ class Stage3PlannerTests(unittest.TestCase):
         )
         self.assertEqual(_slot_cost(plan), 2)
 
+    def test_77k_exposures_300x25_600adv_under_500ms(self):
+        """Regression test for reviewer's 300x25, 600-adv-on-40-pkgs (~58k–77k exposures) world."""
+        rng = random.Random(2026)
+        state = FakeState3()
+        ecos = versions.ECOSYSTEMS
+        pkgs = [(ecos[i % 4], f"pkg-{i:02}") for i in range(40)]
+        by_eco: dict[str, list[str]] = {}
+        for e, n in pkgs:
+            by_eco.setdefault(e, []).append(n)
+        rels_map: dict[tuple[str, str], list[str]] = {}
+        for e, n in pkgs:
+            vs = [f"1.0.{i}-1" if e == "crane" else f"1.0.{i}" for i in range(75)]
+            rels_map[(e, n)] = vs
+            peers = [p for p in by_eco[e] if p != n]
+            for vi, v in enumerate(vs):
+                reqs = []
+                if peers and rng.random() < 0.5:
+                    dp = rng.choice(peers)
+                    dvs = rels_map.get((e, dp))
+                    if dvs:
+                        hi = dvs[min(len(dvs) - 1, vi + rng.randint(5, 25))] if rng.random() < 0.6 else None
+                        reqs.append((dp, {"introduced": None, "fixed": hi}))
+                state.add_release(e, n, v, reqs)
+        for d in range(300):
+            chosen = rng.sample(pkgs, 25)
+            installed = {pk: rels_map[pk][rng.randint(0, 45)] for pk in chosen}
+            state.add_deployment(f"d{d:03}", rng.randint(1, 5), list(range(7)), installed)
+        for a in range(600):
+            pk = pkgs[a % 40]
+            vs = rels_map[pk]
+            i0 = rng.randint(0, 25)
+            i1 = rng.randint(i0 + 25, len(vs) - 1)
+            state.add_advisory(
+                f"ADV-{a:04}",
+                pk[0],
+                pk[1],
+                [{"introduced": vs[i0], "fixed": vs[i1]}],
+                severity=rng.randint(10, 100),
+                likelihood=rng.randint(1, 900),
+            )
+        state.refresh_exposures(10)
+
+        for slots in (400, 1000):
+            t0 = time.perf_counter()
+            ups = make_plan(state, 14, slots)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLessEqual(_slot_cost(ups), slots)
+            for did in {u["deployment_id"] for u in ups}:
+                self.assertIsNone(_broken(state, did, ups))
+            self.assertLessEqual(elapsed_ms, 500.0, f"77k world slots={slots} took {elapsed_ms:.1f} ms")
+
+        old_budget = planner_mod._TIME_BUDGET_S
+        try:
+            planner_mod._TIME_BUDGET_S = -1.0
+            t0 = time.perf_counter()
+            ups = make_plan(state, 14, 400)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLessEqual(_slot_cost(ups), 400)
+            for did in {u["deployment_id"] for u in ups}:
+                self.assertIsNone(_broken(state, did, ups))
+            self.assertLessEqual(elapsed_ms, 500.0, f"77k world forced-timeout took {elapsed_ms:.1f} ms")
+        finally:
+            planner_mod._TIME_BUDGET_S = old_budget
+
 
 if __name__ == "__main__":
     unittest.main()

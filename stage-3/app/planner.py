@@ -30,7 +30,7 @@ _VER_LOOKAHEAD_DAYS = 7
 _VER_DISCOUNT = 0.96
 _WAIT_HORIZON_DAYS = 14
 _WAIT_POWER = 0.35
-_TIME_BUDGET_S = 0.400
+_TIME_BUDGET_S = 0.250
 _GREEDY_MEND_NODES = 64
 _GREEDY_MEND_MAX_SLOTS = 6
 _RULE4_MEND_NODES = 2500
@@ -307,8 +307,12 @@ class _DepContext:
         self.canon_cache = canon_cache
         self.sk_cache = sk_cache
         self._sorted_non_yanked: dict[tuple[str, str], list[tuple[object, str, object]]] = {}
+        self._sorted_non_yanked_reqs: dict[tuple[str, str], list[tuple[object, str, object, frozenset]]] = {}
+        self._ver_req_pks: dict[tuple[tuple[str, str], str], frozenset] = {}
         self._newer_cache: dict[tuple[str, tuple[str, str]], list[tuple[object, str, object]]] = {}
         self._running_sk: dict[str, dict[tuple[str, str], object]] = {}
+        self._running_keys: dict[str, set] = {}
+        self._already_sk: dict[str, dict[tuple[str, str], object]] = {}
         self._dep_rev: dict[str, dict[tuple[str, str], list[tuple[tuple[str, str], object, object]]]] = {}
         self._needs_cache: dict[tuple[tuple[str, str], str], list[tuple[tuple[str, str], object, object]]] = {}
 
@@ -354,6 +358,33 @@ class _DepContext:
             running = self.state.deployments[dep_id]["packages"]
             res = {pk: self.sk(pk[0], ver) for pk, ver in running.items()}
             self._running_sk[dep_id] = res
+            self._running_keys[dep_id] = set(res.keys())
+        return res
+
+    def running_keys(self, dep_id: str) -> set:
+        rk = self._running_keys.get(dep_id)
+        if rk is None:
+            self.running_sk_map(dep_id)
+            rk = self._running_keys[dep_id]
+        return rk
+
+    def already_sk_map(self, dep_id: str) -> dict[tuple[str, str], object]:
+        res = self._already_sk.get(dep_id)
+        if res is None:
+            res = {}
+            self._already_sk[dep_id] = res
+        return res
+
+    def record_committed(self, dep_id: str, pk: tuple[str, str], ver: str) -> None:
+        self.already_sk_map(dep_id)[pk] = self.sk(pk[0], ver)
+
+    def req_pks_for(self, pk: tuple[str, str], ver: str) -> frozenset:
+        key = (pk, ver)
+        res = self._ver_req_pks.get(key)
+        if res is None:
+            ns = self.needs_sk(pk, ver)
+            res = frozenset(tpk for tpk, _, _ in ns) if ns else frozenset()
+            self._ver_req_pks[key] = res
         return res
 
     def non_yanked_sorted(self, pk: tuple[str, str]) -> list[tuple[object, str, object]]:
@@ -370,6 +401,18 @@ class _DepContext:
             built.sort(key=lambda x: x[0])
             res = built
             self._sorted_non_yanked[pk] = res
+        return res
+
+    def non_yanked_sorted_with_reqs(
+        self, pk: tuple[str, str]
+    ) -> list[tuple[object, str, object, frozenset]]:
+        res = self._sorted_non_yanked_reqs.get(pk)
+        if res is None:
+            res = [
+                (rsk, rver, rcv, self.req_pks_for(pk, rver))
+                for rsk, rver, rcv in self.non_yanked_sorted(pk)
+            ]
+            self._sorted_non_yanked_reqs[pk] = res
         return res
 
     def newer_releases(
@@ -394,22 +437,18 @@ class _DepContext:
         ck = (dep_id, pk)
         res = self._newer_cache.get(ck)
         if res is None:
-            rels = self.non_yanked_sorted(pk)
+            rels = self.non_yanked_sorted_with_reqs(pk)
             if not rels:
                 res = []
             else:
                 running_sk = self.running_sk_map(dep_id)
+                rkeys = self._running_keys[dep_id]
                 cur_sk = running_sk[pk]
-                out = []
-                for item in rels:
-                    if item[0] <= cur_sk:
-                        continue
-                    # Fast exact Rule 3 filter: cannot require a package not running on dep_id.
-                    reqs = self.needs_sk(pk, item[1])
-                    if reqs and any(tpk not in running_sk for tpk, _, _ in reqs):
-                        continue
-                    out.append(item)
-                res = out
+                res = [
+                    (rsk, rver, rcv)
+                    for rsk, rver, rcv, req_pks in rels
+                    if rsk > cur_sk and (not req_pks or req_pks <= rkeys)
+                ]
             self._newer_cache[ck] = res
         return res
 
@@ -481,6 +520,49 @@ class _DepContext:
 
         return broken
 
+    def has_broken_sk(
+        self,
+        dep_id: str,
+        chosen: dict[tuple[str, str], str],
+        chosen_sk: dict[tuple[str, str], object],
+        already_on_d: dict[tuple[str, str], str],
+        already_sk: dict[tuple[str, str], object],
+        running_sk: dict[tuple[str, str], object],
+        rev: dict[tuple[str, str], list[tuple[tuple[str, str], object, object]]],
+    ) -> bool:
+        """Zero-allocation boolean check for any broken requirement caused by chosen + already_on_d."""
+        has_already = bool(already_on_d)
+        for holder_pk, holder_ver in chosen.items():
+            for target_pk, isk, fsk in self.needs_sk(holder_pk, holder_ver):
+                tsk = chosen_sk.get(target_pk)
+                if tsk is None:
+                    if has_already:
+                        tsk = already_sk.get(target_pk)
+                    if tsk is None:
+                        tsk = running_sk.get(target_pk)
+                if tsk is None or (isk is not None and tsk < isk) or (fsk is not None and tsk >= fsk):
+                    return True
+
+        for target_pk, tsk in chosen_sk.items():
+            rlist = rev.get(target_pk)
+            if not rlist:
+                continue
+            for holder_pk, isk, fsk in rlist:
+                if holder_pk in chosen or (has_already and holder_pk in already_on_d):
+                    continue
+                if (isk is not None and tsk < isk) or (fsk is not None and tsk >= fsk):
+                    return True
+
+        if has_already:
+            for holder_pk, holder_ver in already_on_d.items():
+                if holder_pk in chosen:
+                    continue
+                for target_pk, isk, fsk in self.needs_sk(holder_pk, holder_ver):
+                    tsk = chosen_sk.get(target_pk)
+                    if tsk is not None and ((isk is not None and tsk < isk) or (fsk is not None and tsk >= fsk)):
+                        return True
+        return False
+
     def is_compatible(
         self,
         dep_id: str,
@@ -493,8 +575,42 @@ class _DepContext:
         running_sk = self.running_sk_map(dep_id)
         rev = self.rev_deps(dep_id)
         extra_sk = {pk: self.sk(pk[0], ver) for pk, ver in extra.items()}
-        already_sk = {pk: self.sk(pk[0], ver) for pk, ver in already_on_d.items()} if already_on_d else {}
-        return not self.broken_list_sk(dep_id, extra, extra_sk, already_on_d, already_sk, running_sk, rev)
+        already_sk = self.already_sk_map(dep_id) if already_on_d else {}
+        return not self.has_broken_sk(dep_id, extra, extra_sk, already_on_d, already_sk, running_sk, rev)
+
+    def is_single_compatible(
+        self,
+        dep_id: str,
+        pk: tuple[str, str],
+        ver: str,
+        already_on_d: dict[tuple[str, str], str],
+    ) -> bool:
+        """Fast allocation-free compatibility check for a single upgrade (pk -> ver)."""
+        if pk in already_on_d:
+            return False
+        running_sk = self.running_sk_map(dep_id)
+        tsk = self.sk(pk[0], ver)
+        has_already = bool(already_on_d)
+        already_sk = self.already_sk_map(dep_id) if has_already else None
+        for dep_pk, isk, fsk in self.needs_sk(pk, ver):
+            dsk = already_sk.get(dep_pk) if has_already else None
+            if dsk is None:
+                dsk = running_sk.get(dep_pk)
+            if dsk is None or (isk is not None and dsk < isk) or (fsk is not None and dsk >= fsk):
+                return False
+        rlist = self.rev_deps(dep_id).get(pk)
+        if rlist:
+            for holder_pk, isk, fsk in rlist:
+                if has_already and holder_pk in already_on_d:
+                    continue
+                if (isk is not None and tsk < isk) or (fsk is not None and tsk >= fsk):
+                    return False
+        if has_already:
+            for holder_pk, holder_ver in already_on_d.items():
+                for dep_pk, isk, fsk in self.needs_sk(holder_pk, holder_ver):
+                    if dep_pk == pk and ((isk is not None and tsk < isk) or (fsk is not None and tsk >= fsk)):
+                        return False
+        return True
 
     def mend_set(
         self,
@@ -895,6 +1011,7 @@ def make_plan_policy(state, day: int, slots: int) -> list[dict]:
         dmap = chosen_by_dep.setdefault(dep_id, {})
         for pk, ver in extra.items():
             dmap[pk] = ver
+            ctx.record_committed(dep_id, pk, ver)
             upgrades.append(
                 {
                     "deployment_id": dep_id,
@@ -996,6 +1113,7 @@ def _fill_free_and_rule4(
         dmap = chosen_by_dep.setdefault(dep_id, {})
         for pk, ver in extra.items():
             dmap[pk] = ver
+            ctx.record_committed(dep_id, pk, ver)
             if pk[0] == "plain":
                 used_slots += 1
             else:
@@ -1033,7 +1151,7 @@ def _fill_free_and_rule4(
             for rver, _ in opts:
                 if ctx.sk(pk[0], rver) <= cur_sk:
                     continue
-                if not ctx.is_compatible(dep_id, {pk: rver}, dmap):
+                if not ctx.is_single_compatible(dep_id, pk, rver, dmap):
                     continue
                 sc, closes = _pair_score_at_version(
                     pk[0], dep["criticality"], cur_ver, rver, exps, pkg_cache[pk], day, ctx.sk_cache
@@ -1061,7 +1179,7 @@ def _fill_free_and_rule4(
             )
             found_single = None
             for _, _, rep_ver in plat_list:
-                if ctx.is_compatible(dep_id, {pk: rep_ver}, dmap):
+                if ctx.is_single_compatible(dep_id, pk, rep_ver, dmap):
                     found_single = rep_ver
                     break
             if found_single is not None:
@@ -1141,16 +1259,25 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
 
     elig_by_pair: dict[tuple[str, tuple[str, str]], list[dict]] = {}
     needed_pkgs: set[tuple[str, str]] = set()
+    dep_eligible: dict[str, bool] = {}
+    deps = state.deployments
+    timed_out = False
 
-    for exp in state.exposures.values():
+    for exp_num, exp in enumerate(state.exposures.values()):
+        if not timed_out and (exp_num & 4095) == 4095 and time.monotonic() >= deadline:
+            timed_out = True
         dep_id = exp["deployment_id"]
-        dep = state.deployments.get(dep_id)
-        if dep is None or wd not in dep["windows"] or state.frozen(dep_id, day):
+        elig = dep_eligible.get(dep_id)
+        if elig is None:
+            dep = deps.get(dep_id)
+            elig = dep is not None and wd in dep["windows"] and not state.frozen(dep_id, day)
+            dep_eligible[dep_id] = elig
+        if not elig:
             continue
         eco = exp["ecosystem"]
         pkg = exp["package"]
         pk = (eco, pkg)
-        if pk not in dep["packages"]:
+        if pk not in deps[dep_id]["packages"]:
             continue
         needed_pkgs.add(pk)
         elig_by_pair.setdefault((dep_id, pk), []).append(exp)
@@ -1159,22 +1286,24 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
         return []
 
     # Also precompute package cache entries for any package that might be touched as a mending dependency.
-    for dep_id in {d for d, _ in elig_by_pair}:
-        for pk in state.deployments[dep_id]["packages"]:
-            needed_pkgs.add(pk)
+    for dep_id in dep_eligible:
+        if dep_eligible[dep_id]:
+            for pk in deps[dep_id]["packages"]:
+                needed_pkgs.add(pk)
 
     pkg_cache = _precompute_packages(state, needed_pkgs, day, sk_cache, canon_cache)
+    if not timed_out and time.monotonic() >= deadline:
+        timed_out = True
 
     # Freeze-aware maintenance-window urgency multiplier per eligible deployment.
     wait_mult: dict[str, float] = {}
     for dep_id, _ in elig_by_pair:
         if dep_id not in wait_mult:
-            wait_mult[dep_id] = _wait_days(state.deployments[dep_id], state, day) ** _WAIT_POWER
+            wait_mult[dep_id] = _wait_days(deps[dep_id], state, day) ** _WAIT_POWER
 
     chosen_by_dep: dict[str, dict[tuple[str, str], str]] = {}
     used_groups: set[tuple] = set()
     used_slots = 0
-    timed_out = False
 
     # Step 1: Build candidate co-upgrade sets per eligible (dep_id, pk).
     # Each candidate on dep_id is (footprint, chosen_dict, weighted_score).
@@ -1188,18 +1317,14 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
     dep_exps_by_pk: dict[tuple[str, str], list[dict]] = elig_by_pair
 
     for (dep_id, pk), exps in elig_by_pair.items():
-        if not timed_out and (pair_num & 31) == 31 and time.monotonic() >= deadline:
+        if timed_out or ((pair_num & 15) == 15 and time.monotonic() >= deadline):
             timed_out = True
             break
         pair_num += 1
-        dep = state.deployments[dep_id]
+        dep = deps[dep_id]
         cur_ver = dep["packages"][pk]
         crit = dep["criticality"]
         wm = wait_mult[dep_id]
-        # Skip pairs with no Rule-3-feasible newer release (e.g. every release requires a missing package).
-        valid_newer_vers = {rver for _, rver, _ in ctx.newer_releases_for_dep(dep_id, pk)}
-        if not valid_newer_vers:
-            continue
         plat_list = _evaluate_plateaus_for_pair(
             pk[0], crit, cur_ver, exps, pkg_cache[pk], day, sk_cache
         )
@@ -1207,28 +1332,31 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
             continue
 
         seen_fp_for_pair: set[frozenset[tuple]] = set()
-        # Try top plateaus (plus any that mend cleanly if top plateau is blocked).
-        # For non-plain packages, collect multiple positive plateaus so deployments can align on a shared group!
-        max_tries = 12 if pk[0] != "plain" else 4
+        # Plain packages cannot share slots, so 1 valid positive plateau suffices.
+        # Non-plain packages evaluate up to 4 top plateaus so cohorts align on shared groups.
+        max_tries = 4 if pk[0] != "plain" else 1
         tries = 0
         best_single_neg: tuple[float, dict[tuple[str, str], str]] | None = None
         mend_budget = min(slots, _GREEDY_MEND_MAX_SLOTS)
+        rkeys = ctx.running_keys(dep_id)
 
         for raw_sc, _, rep_ver in plat_list:
-            if rep_ver not in valid_newer_vers:
-                continue
             if tries >= max_tries and seen_fp_for_pair:
                 break
             if raw_sc <= 0.0 and seen_fp_for_pair:
                 break
-            if not timed_out and time.monotonic() >= deadline:
+            if (tries & 3) == 3 and time.monotonic() >= deadline:
                 timed_out = True
                 break
+            req_pks = ctx.req_pks_for(pk, rep_ver)
+            if req_pks and not (req_pks <= rkeys):
+                continue
             tries += 1
 
             # Fast check: single upgrade with no broken requirements.
-            if ctx.is_compatible(dep_id, {pk: rep_ver}, {}):
+            if ctx.is_single_compatible(dep_id, pk, rep_ver, {}):
                 chosen = {pk: rep_ver}
+                total_sc = raw_sc
             else:
                 # Co-upgrade mending search.
                 found, _ = ctx.mend_set(
@@ -1244,27 +1372,28 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
                 if found is None:
                     continue
                 chosen = found
+                total_sc = 0.0
+                for mpk, mver in chosen.items():
+                    if mpk == pk:
+                        total_sc += raw_sc
+                    else:
+                        m_exps = dep_exps_by_pk.get((dep_id, mpk)) or []
+                        msc, _ = _pair_score_at_version(
+                            mpk[0],
+                            crit,
+                            dep["packages"][mpk],
+                            mver,
+                            m_exps,
+                            pkg_cache[mpk],
+                            day,
+                            sk_cache,
+                        )
+                        total_sc += msc
 
             fp = _footprint(dep_id, chosen, ctx)
             if fp in seen_fp_for_pair:
                 continue
             seen_fp_for_pair.add(fp)
-
-            # Exact total score across all packages in chosen (including any co-upgraded dependencies).
-            total_sc = 0.0
-            for mpk, mver in chosen.items():
-                m_exps = dep_exps_by_pk.get((dep_id, mpk)) or []
-                msc, _ = _pair_score_at_version(
-                    mpk[0],
-                    crit,
-                    dep["packages"][mpk],
-                    mver,
-                    m_exps,
-                    pkg_cache[mpk],
-                    day,
-                    sk_cache,
-                )
-                total_sc += msc
 
             if total_sc > 0.0:
                 bundles.setdefault(fp, []).append((dep_id, chosen, total_sc * wm))
@@ -1299,7 +1428,7 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
             marg = wsc - prev_sum
             if marg <= 0.0:
                 continue
-            if not ctx.is_compatible(dep_id, chosen, dmap):
+            if dmap and not ctx.is_compatible(dep_id, chosen, dmap):
                 continue
             valid.append((dep_id, chosen, marg))
             gain += marg
@@ -1372,13 +1501,14 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
             dmap = chosen_by_dep.setdefault(dep_id, {})
             if any(mpk in dmap for mpk in chosen):
                 continue
-            if not ctx.is_compatible(dep_id, chosen, dmap):
+            if dmap and not ctx.is_compatible(dep_id, chosen, dmap):
                 continue
             mcost = _marginal_slot_cost(chosen, used_groups, dep_id, state, canon_cache)
             if mcost > slots - used_slots:
                 continue
             for mpk, mver in chosen.items():
                 dmap[mpk] = mver
+                ctx.record_committed(dep_id, mpk, mver)
                 assigned_score[(dep_id, mpk)] = marg / len(chosen)
                 if mpk[0] == "plain":
                     used_slots += 1
@@ -1410,6 +1540,7 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
             dmap = chosen_by_dep.setdefault(dep_id, {})
             for mpk, mver in chosen.items():
                 dmap[mpk] = mver
+                ctx.record_committed(dep_id, mpk, mver)
                 if mpk[0] == "plain":
                     used_slots += 1
                 else:
