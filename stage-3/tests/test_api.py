@@ -7,12 +7,13 @@ Runs only when ``BASE_URL`` is set in the environment (e.g.
 from __future__ import annotations
 
 import copy
+import http.client
 import json
 import os
+import random
+import re
 import unittest
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 
 BASE_URL = os.environ.get("BASE_URL", "").strip().rstrip("/")
@@ -55,6 +56,20 @@ def parse_version_tuple(version: str) -> tuple[int, int, int]:
     return (int(parts[0]), int(parts[1]), int(parts[2]))
 
 
+_CONN_STATE: dict[str, http.client.HTTPConnection] = {}
+
+
+def _get_conn(base_url: str, timeout: float) -> tuple[http.client.HTTPConnection, str]:
+    parsed = urllib.parse.urlsplit(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    conn = _CONN_STATE.get(base_url)
+    if conn is None:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        _CONN_STATE[base_url] = conn
+    return conn, parsed.path.rstrip("/")
+
+
 def raw_http(
     method: str,
     path: str,
@@ -67,7 +82,6 @@ def raw_http(
     content_type: str = "application/json",
     timeout: float = 10.0,
 ) -> tuple[int, dict | list | None, bytes]:
-    url = f"{BASE_URL}{path}"
     headers: dict[str, str] = {}
     if auth_header is not None:
         headers["Authorization"] = auth_header
@@ -89,14 +103,24 @@ def raw_http(
         else:
             data = json.dumps(body).encode("utf-8")
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+    raw = b""
+    status = 0
+    for attempt in range(2):
+        conn, base_path = _get_conn(BASE_URL, timeout)
+        try:
+            conn.request(method, f"{base_path}{path}", body=data, headers=headers)
+            resp = conn.getresponse()
             raw = resp.read()
             status = resp.status
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
-        status = exc.code
+            break
+        except (http.client.HTTPException, OSError):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            _CONN_STATE.pop(BASE_URL, None)
+            if attempt == 1:
+                raise
 
     if not raw:
         return status, None, raw
@@ -1524,6 +1548,424 @@ class ExposureStage1ApiTests(unittest.TestCase):
             self.assert_error(st, data, 422, "validation_failed")
             st, data, _ = raw_http("GET", f"/deployments/d1?as_of={bad}", token=OPS_TOKEN)
             self.assert_error(st, data, 422, "validation_failed")
+
+    def test_random_fleets_stage3_plan_rules_and_purity(self) -> None:
+        """Independent black-box oracle over 40 seeded fleets x slots (1, 2, 3, 10)."""
+        wren_re = re.compile(r"\A(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\Z")
+        heron_re = re.compile(r"\A(?:(\d+)!)?(\d+(?:\.\d+){0,4})(?:(\.dev|a|b|rc|\.post)(\d+))?\Z")
+        heron_suf = {".dev": 0, "a": 1, "b": 2, "rc": 3, None: 4, ".post": 5}
+
+        def ver_key(eco: str, text: str) -> tuple:
+            if eco == "plain":
+                a, b, c = text.split(".")
+                return (int(a), int(b), int(c))
+            if eco == "wren":
+                m = wren_re.match(text)
+                assert m is not None, f"bad wren version {text!r}"
+                base = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                pre = m.group(4)
+                if pre is None:
+                    return (*base, 1, ())
+                items = tuple((1, int(p)) if p.isdigit() else (0, p) for p in pre.split("."))
+                return (*base, 0, items)
+            if eco == "heron":
+                m = heron_re.match(text)
+                assert m is not None, f"bad heron version {text!r}"
+                ep = int(m.group(1)) if m.group(1) else 0
+                rel = [int(p) for p in m.group(2).split(".")]
+                rel.extend([0] * (5 - len(rel)))
+                return (ep, tuple(rel), heron_suf[m.group(3)], int(m.group(4)) if m.group(4) else 0)
+            raise ValueError(f"unsupported eco {eco!r}")
+
+        def in_range(eco: str, ver: str, rng: dict) -> bool:
+            vk = ver_key(eco, ver)
+            if rng["introduced"] is not None and vk < ver_key(eco, rng["introduced"]):
+                return False
+            if rng["fixed"] is not None and vk >= ver_key(eco, rng["fixed"]):
+                return False
+            return True
+
+        def in_any_range(eco: str, ver: str, ranges: list[dict]) -> bool:
+            return any(in_range(eco, ver, r) for r in ranges)
+
+        def slot_cost(upgrades: list[dict]) -> int:
+            used = 0
+            shared: set[tuple[str, str, tuple]] = set()
+            for u in upgrades:
+                if u["ecosystem"] == "plain":
+                    used += 1
+                else:
+                    g = (u["ecosystem"], u["package"], ver_key(u["ecosystem"], u["version"]))
+                    if g not in shared:
+                        shared.add(g)
+                        used += 1
+            return used
+
+        def reqs_hold(final_pkgs: dict, upgraded_pks: set, req_map: dict) -> bool:
+            for pk in upgraded_pks:
+                v = final_pkgs[pk]
+                for dep_pk, rng in req_map.get((pk, ver_key(pk[0], v)), ()):
+                    dep_v = final_pkgs.get(dep_pk)
+                    if dep_v is None or not in_range(dep_pk[0], dep_v, rng):
+                        return False
+            for src_pk, src_v in final_pkgs.items():
+                for dep_pk, rng in req_map.get((src_pk, ver_key(src_pk[0], src_v)), ()):
+                    if dep_pk in upgraded_pks:
+                        if not in_range(dep_pk[0], final_pkgs[dep_pk], rng):
+                            return False
+            return True
+
+        def eco_ladder(eco: str) -> tuple[list[str], dict[str, str]]:
+            if eco == "plain":
+                return ["1.0.0", "1.1.0", "2.0.0"], {}
+            if eco == "wren":
+                return (
+                    ["1.0.0-rc.1", "1.0.0+b1", "2.0.0"],
+                    {"1.0.0+b1": "1.0.0+b2"},
+                )
+            # heron
+            return (
+                ["1.0", "1.1", "2.0"],
+                {"1.0": "1.0.0", "1.1": "0!1.1.0"},
+            )
+
+        def build_spec(seed: int) -> dict:
+            rng = random.Random(seed)
+            n_deps = rng.randint(2, 6)
+            deps = []
+            for i in range(n_deps):
+                wins = sorted(rng.sample(range(7), rng.randint(1, 3)))
+                if i == 0 and 0 not in wins:
+                    wins = sorted(set(wins) | {0})
+                deps.append({
+                    "deployment_id": f"d{i}",
+                    "team_id": "t1" if i % 2 == 0 else "t2",
+                    "criticality": rng.randint(1, 5),
+                    "windows": wins,
+                })
+
+            # Build 1 ecosystem graph with depth-3 chain or diamond (4 pkgs), plus 0-1 extra plain/heron/wren pkg
+            primary_eco = rng.choice(["wren", "heron", "plain"])
+            ladder, alts = eco_ladder(primary_eco)
+            shape = rng.choice(["chain3", "diamond", "mixed"])
+
+            # Graph edges (parent -> list[child])
+            if shape == "chain3":
+                # top -> mid1 -> mid2 -> leaf (depth 3)
+                pkg_names = ["top", "mid1", "mid2", "leaf"]
+                edges = {"top": ["mid1"], "mid1": ["mid2"], "mid2": ["leaf"], "leaf": []}
+            elif shape == "diamond":
+                # api -> a, api -> b, a -> leaf, b -> leaf
+                pkg_names = ["api", "svc-a", "svc-b", "leaf"]
+                edges = {"api": ["svc-a", "svc-b"], "svc-a": ["leaf"], "svc-b": ["leaf"], "leaf": []}
+            else:
+                pkg_names = ["api", "worker", "leaf"]
+                edges = {"api": ["leaf"], "worker": ["leaf"], "leaf": []}
+
+            releases = []
+            for p in pkg_names:
+                for vi, v in enumerate(ladder):
+                    reqs = []
+                    for child in edges[p]:
+                        mode = rng.choice(["open", "tight", "compat", "cap"])
+                        if mode == "open":
+                            r = {"introduced": None, "fixed": None}
+                        elif mode == "tight":
+                            # Requires matching index or newer (forces co-upgrade if child is at v0 and parent moves to v1)
+                            if vi == 0:
+                                r = {"introduced": None, "fixed": ladder[1]}
+                            elif vi == 1:
+                                r = {"introduced": ladder[1], "fixed": None}
+                            else:
+                                r = {"introduced": ladder[1], "fixed": None}
+                        elif mode == "cap":
+                            if vi == 0:
+                                r = {"introduced": None, "fixed": ladder[1]}
+                            elif vi == 1:
+                                r = {"introduced": ladder[1], "fixed": ladder[2]}
+                            else:
+                                r = {"introduced": ladder[1], "fixed": None}
+                        else:
+                            r = {"introduced": ladder[0], "fixed": None}
+                        reqs.append({"package": child, "range": r})
+                    releases.append({
+                        "ecosystem": primary_eco,
+                        "package": p,
+                        "version": v,
+                        "requires": reqs,
+                    })
+
+            # Optional extra package in a different ecosystem
+            extra_pk = None
+            if rng.random() < 0.7:
+                other_eco = rng.choice([e for e in ("plain", "wren", "heron") if e != primary_eco])
+                o_lad, _ = eco_ladder(other_eco)
+                extra_pk = (other_eco, "util")
+                for v in o_lad:
+                    releases.append({"ecosystem": other_eco, "package": "util", "version": v, "requires": []})
+
+            # Yanks: optionally yank v1 of one package
+            yanks = []
+            if rng.random() < 0.45:
+                yp = rng.choice(pkg_names)
+                yanks.append({"ecosystem": primary_eco, "package": yp, "version": ladder[1]})
+
+            # Advisories: cover leaf (and optionally one parent or extra pkg)
+            advisories = []
+            adv_targets = [(primary_eco, pkg_names[-1], ladder)]
+            if rng.random() < 0.5:
+                adv_targets.append((primary_eco, pkg_names[0], ladder))
+            if extra_pk is not None and rng.random() < 0.7:
+                adv_targets.append((extra_pk[0], extra_pk[1], eco_ladder(extra_pk[0])[0]))
+            for ai, (ae, ap, alad) in enumerate(adv_targets):
+                fixed = alad[1] if rng.random() < 0.7 else alad[2]
+                advisories.append({
+                    "advisory_id": f"A{ai}",
+                    "ecosystem": ae,
+                    "package": ap,
+                    "ranges": [{"introduced": None, "fixed": fixed}],
+                    "severity": rng.randint(40, 100),
+                    "likelihood": rng.randint(10, 500),
+                })
+
+            # Scans on day 0
+            scans = {}
+            for d in deps:
+                did = d["deployment_id"]
+                entries = []
+                for p in pkg_names:
+                    v = ladder[0] if rng.random() < 0.8 else ladder[1]
+                    if v in alts and rng.random() < 0.4:
+                        v = alts[v]
+                    entries.append({"ecosystem": primary_eco, "package": p, "version": v})
+                if extra_pk is not None and rng.random() < 0.7:
+                    o_lad, _ = eco_ladder(extra_pk[0])
+                    entries.append({"ecosystem": extra_pk[0], "package": extra_pk[1], "version": o_lad[0]})
+                scans[did] = entries
+
+            # Freeze 0-1 deployment on plan day 7
+            freezes = []
+            if rng.random() < 0.4:
+                f_did = rng.choice(deps)["deployment_id"]
+                freezes.append({"deployment_id": f_did, "from": 7, "until": 7})
+
+            return {
+                "seed": seed,
+                "deps": deps,
+                "releases": releases,
+                "yanks": yanks,
+                "advisories": advisories,
+                "scans": scans,
+                "freezes": freezes,
+            }
+
+        plan_day = 7  # 7 % 7 == 0
+        for seed in range(1000, 1040):
+            spec = build_spec(seed)
+            for slots in (1, 2, 3, 10):
+                reset_body = {
+                    "teams": [
+                        {"team_id": "t1", "token": T1_TOKEN},
+                        {"team_id": "t2", "token": T2_TOKEN},
+                    ],
+                    "deployments": spec["deps"],
+                    "feed_token": FEED_TOKEN,
+                    "scanner_token": SCANNER_TOKEN,
+                    "ops_token": OPS_TOKEN,
+                }
+                st, _, _ = raw_http("POST", "/_test/reset", body=reset_body, send_key=False)
+                self.assertEqual(st, 204)
+
+                rel_map: dict[tuple[str, str], dict[tuple, str]] = {}
+                req_map: dict[tuple[tuple[str, str], tuple], list[tuple[tuple[str, str], dict]]] = {}
+                for r in spec["releases"]:
+                    st, _, _ = self.release(
+                        r["package"], r["version"], 0,
+                        ecosystem=r["ecosystem"], requires=r["requires"],
+                    )
+                    self.assertEqual(st, 201)
+                    pk = (r["ecosystem"], r["package"])
+                    vk = ver_key(r["ecosystem"], r["version"])
+                    rel_map.setdefault(pk, {})[vk] = r["version"]
+                    req_map[(pk, vk)] = [((r["ecosystem"], rq["package"]), rq["range"]) for rq in r["requires"]]
+
+                yanked: dict[tuple[str, str], set[tuple]] = {}
+                for y in spec["yanks"]:
+                    st, _, _ = self.yank(y["package"], y["version"], 0, ecosystem=y["ecosystem"])
+                    self.assertEqual(st, 200)
+                    pk = (y["ecosystem"], y["package"])
+                    yanked.setdefault(pk, set()).add(ver_key(y["ecosystem"], y["version"]))
+
+                adv_by_id = {}
+                for a in spec["advisories"]:
+                    st, _, _ = self.advisory(
+                        a["advisory_id"], a["package"], a["ranges"],
+                        a["severity"], a["likelihood"], 0, ecosystem=a["ecosystem"],
+                    )
+                    self.assertEqual(st, 201)
+                    adv_by_id[a["advisory_id"]] = a
+
+                dep_pkgs: dict[str, dict[tuple[str, str], str]] = {}
+                for did, entries in spec["scans"].items():
+                    st, _, _ = self.scan(did, entries, 0)
+                    self.assertEqual(st, 200)
+                    dep_pkgs[did] = {(e["ecosystem"], e["package"]): e["version"] for e in entries}
+
+                frozen_deps: set[str] = set()
+                for fr in spec["freezes"]:
+                    st, _, _ = self.freeze(fr["deployment_id"], fr["from"], fr["until"], 0)
+                    self.assertEqual(st, 201)
+                    if fr["from"] <= plan_day <= fr["until"]:
+                        frozen_deps.add(fr["deployment_id"])
+
+                # Advance high_day to plan_day before snapshotting so POST /plans itself changes nothing
+                st, _, _ = self.release("clock-tick", "1.0.0", plan_day, ecosystem="plain")
+                self.assertEqual(st, 201)
+
+                dep_by_id = {d["deployment_id"]: d for d in spec["deps"]}
+
+                # Snapshot state before POST /plans for purity check
+                pre_sum = raw_http("GET", "/summary", token=OPS_TOKEN)[1]
+                pre_exps = raw_http("GET", "/exposures?limit=500", token=OPS_TOKEN)[1]
+                pre_deps = {
+                    did: raw_http("GET", f"/deployments/{did}", token=OPS_TOKEN)[1]
+                    for did in dep_by_id
+                }
+
+                k_plan = self.fresh_key()
+                st, plan_resp, plan_raw = self.plan(plan_day, slots, key=k_plan)
+                self.assertEqual(st, 201, f"seed={seed} slots={slots} plan failed: {plan_resp!r}")
+                upgrades = plan_resp["plan"]["upgrades"]
+                ctx_msg = f"seed={seed} slots={slots} spec={spec} upgrades={upgrades}"
+
+                # Purity: state unchanged and same keyed request returns identical response
+                self.assertEqual(raw_http("GET", "/summary", token=OPS_TOKEN)[1], pre_sum, f"summary mutated: {ctx_msg}")
+                self.assertEqual(raw_http("GET", "/exposures?limit=500", token=OPS_TOKEN)[1], pre_exps, f"exposures mutated: {ctx_msg}")
+                for did in dep_by_id:
+                    self.assertEqual(raw_http("GET", f"/deployments/{did}", token=OPS_TOKEN)[1], pre_deps[did], f"dep {did} mutated: {ctx_msg}")
+                st2, _resp2, raw2 = self.plan(plan_day, slots, key=k_plan)
+                self.assertEqual(st2, 201)
+                self.assertEqual(raw2, plan_raw, f"replay differed: {ctx_msg}")
+
+                # Rule 3 checks
+                seen_dp: set[tuple[str, str, str]] = set()
+                upgrades_by_dep: dict[str, dict[tuple[str, str], str]] = {}
+                for u in upgrades:
+                    self.assertEqual(set(u.keys()), {"deployment_id", "ecosystem", "package", "version"}, ctx_msg)
+                    did = u["deployment_id"]
+                    eco = u["ecosystem"]
+                    pkg = u["package"]
+                    ver = u["version"]
+                    pk = (eco, pkg)
+                    self.assertIn(did, dep_by_id, f"unknown dep: {ctx_msg}")
+                    self.assertIn(plan_day % 7, dep_by_id[did]["windows"], f"outside window: {ctx_msg}")
+                    self.assertNotIn(did, frozen_deps, f"frozen dep upgraded: {ctx_msg}")
+                    self.assertNotIn((did, eco, pkg), seen_dp, f"duplicate (dep,pkg): {ctx_msg}")
+                    seen_dp.add((did, eco, pkg))
+                    self.assertIn(pk, dep_pkgs[did], f"uninstalled pkg upgraded: {ctx_msg}")
+                    vk = ver_key(eco, ver)
+                    self.assertIn(vk, rel_map.get(pk, {}), f"unreleased target: {ctx_msg}")
+                    self.assertEqual(ver, rel_map[pk][vk], f"target text not as released: {ctx_msg}")
+                    self.assertNotIn(vk, yanked.get(pk, ()), f"yanked target: {ctx_msg}")
+                    self.assertGreater(vk, ver_key(eco, dep_pkgs[did][pk]), f"not newer target: {ctx_msg}")
+                    upgrades_by_dep.setdefault(did, {})[pk] = ver
+
+                used_slots = slot_cost(upgrades)
+                self.assertLessEqual(used_slots, slots, f"exceeded slots ({used_slots} > {slots}): {ctx_msg}")
+
+                for did, upg_map in upgrades_by_dep.items():
+                    final_d = {**dep_pkgs[did], **upg_map}
+                    self.assertTrue(
+                        reqs_hold(final_d, set(upg_map.keys()), req_map),
+                        f"rule 3 requirement violated on {did}: {ctx_msg}",
+                    )
+
+                # Rule 4 exhaustive check when fewer slots used than given
+                if used_slots < slots:
+                    open_by_dep: dict[str, list[dict]] = {}
+                    for exp in pre_exps["exposures"]:
+                        open_by_dep.setdefault(exp["deployment_id"], []).append(exp)
+                    base_groups = {
+                        (u["ecosystem"], u["package"], ver_key(u["ecosystem"], u["version"]))
+                        for u in upgrades
+                        if u["ecosystem"] != "plain"
+                    }
+                    rem = slots - used_slots
+
+                    for did, dep_exps in open_by_dep.items():
+                        if did in frozen_deps or (plan_day % 7) not in dep_by_id[did]["windows"]:
+                            continue
+                        already = upgrades_by_dep.get(did, {})
+                        cand_pks = []
+                        cand_vers: dict[tuple[str, str], list[str]] = {}
+                        for pk, cur_v in dep_pkgs[did].items():
+                            if pk in already:
+                                continue
+                            cur_vk = ver_key(pk[0], cur_v)
+                            opts = [
+                                rv for rvk, rv in rel_map.get(pk, {}).items()
+                                if rvk > cur_vk and rvk not in yanked.get(pk, ())
+                            ]
+                            if opts:
+                                cand_pks.append(pk)
+                                cand_vers[pk] = opts
+
+                        # Group open exposures on this deployment by package key
+                        exps_by_pk: dict[tuple[str, str], list[dict]] = {}
+                        for exp in dep_exps:
+                            epk = (exp["ecosystem"], exp["package"])
+                            if epk not in already:
+                                exps_by_pk.setdefault(epk, []).append(exp)
+                        if not exps_by_pk:
+                            continue
+
+                        def closes_open_exposure(chosen: dict) -> bool:
+                            for pk, new_v in chosen.items():
+                                for exp in exps_by_pk.get(pk, ()):
+                                    adv = adv_by_id[exp["advisory_id"]]
+                                    if not in_any_range(pk[0], new_v, adv["ranges"]):
+                                        return True
+                            return False
+
+                        def search(idx: int, chosen: dict, extra_used: int, added_groups: set) -> dict | None:
+                            if chosen and closes_open_exposure(chosen):
+                                final_d = {**dep_pkgs[did], **already, **chosen}
+                                upg_set = set(already.keys()) | set(chosen.keys())
+                                if reqs_hold(final_d, upg_set, req_map):
+                                    return dict(chosen)
+                            if idx >= len(cand_pks):
+                                return None
+                            # Option 1: skip cand_pks[idx]
+                            res = search(idx + 1, chosen, extra_used, added_groups)
+                            if res is not None:
+                                return res
+                            # Option 2: upgrade cand_pks[idx] to one of its valid newer versions
+                            pk = cand_pks[idx]
+                            for nv in cand_vers[pk]:
+                                if pk[0] == "plain":
+                                    cost = 1
+                                    grp = None
+                                else:
+                                    grp = (pk[0], pk[1], ver_key(pk[0], nv))
+                                    cost = 0 if (grp in base_groups or grp in added_groups) else 1
+                                if extra_used + cost > rem:
+                                    continue
+                                chosen[pk] = nv
+                                if grp is not None and cost == 1:
+                                    added_groups.add(grp)
+                                res = search(idx + 1, chosen, extra_used + cost, added_groups)
+                                if grp is not None and cost == 1:
+                                    added_groups.remove(grp)
+                                del chosen[pk]
+                                if res is not None:
+                                    return res
+                            return None
+
+                        witness = search(0, {}, 0, set())
+                        self.assertIsNone(
+                            witness,
+                            f"rule 4 violated on {did}: unused slots={rem}, valid closing set={witness}, {ctx_msg}",
+                        )
 
 
 if __name__ == "__main__":
