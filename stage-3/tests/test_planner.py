@@ -545,6 +545,258 @@ class Stage3PlannerTests(unittest.TestCase):
             self.assertEqual(_slot_cost(plan), 1)
             self.assertTrue(all(u["version"] == "1.1-1" for u in plan))
 
+    # --- Restored Stage 2 regression tests (Stage 2 rules still apply in Stage 3) ---
+
+    def test_shipped_sample_three_crane_one_slot(self):
+        state = FakeState3()
+        for v in ("1.0~rc1-1", "1.0-1"):
+            state.add_release("crane", "libz", v)
+        for did in ("d1", "d2", "d3"):
+            state.add_deployment(did, criticality=2, windows=[0], packages={("crane", "libz"): "1.0~rc1-1"})
+        state.add_advisory("A1", "crane", "libz", [{"introduced": "1.0~rc1-1", "fixed": "1.0-1"}], severity=60)
+        state.refresh_exposures(0)
+
+        for fn in (make_plan_policy, make_plan):
+            plan = fn(state, 0, 2)
+            _assert_rules_3_and_4(self, state, 0, 2, plan)
+            self.assertEqual(len(plan), 3)
+            self.assertEqual(_slot_cost(plan), 1)
+            self.assertTrue(all(u["version"] == "1.0-1" for u in plan))
+
+    def test_yanked_release_skipped_and_same_version_yank(self):
+        state = FakeState3()
+        for v in ("1.0", "2.0", "2.1"):
+            state.add_release("heron", "libz", v)
+        state.yank("heron", "libz", "2.0.0")
+        state.add_deployment("d1", criticality=3, windows=[0], packages={("heron", "libz"): "1.0"})
+        state.add_advisory("A1", "heron", "libz", [{"introduced": "1.0", "fixed": "2.0"}], severity=70)
+        state.refresh_exposures(0)
+
+        want = [{"deployment_id": "d1", "ecosystem": "heron", "package": "libz", "version": "2.1"}]
+        self.assertEqual(make_plan_policy(state, 0, 1), want)
+        self.assertEqual(make_plan(state, 0, 1), want)
+
+    def test_yanked_running_version_between_releases(self):
+        state = FakeState3()
+        for v in ("1.0", "1.5", "2.0"):
+            state.add_release("heron", "libz", v)
+        state.yank("heron", "libz", "1.5")
+        state.add_deployment("d1", criticality=4, windows=[0], packages={("heron", "libz"): "1.5.0"})
+        state.add_advisory("A1", "heron", "libz", [{"introduced": "1.4", "fixed": "1.6"}], severity=80)
+        state.refresh_exposures(0)
+
+        plan = make_plan(state, 0, 1)
+        _assert_rules_3_and_4(self, state, 0, 1, plan)
+        self.assertEqual(
+            plan,
+            [{"deployment_id": "d1", "ecosystem": "heron", "package": "libz", "version": "2.0"}],
+        )
+
+    def test_frozen_deployment_skipped_on_freeze_days_only(self):
+        state = FakeState3()
+        state.add_release("wren", "liba", "1.0.0")
+        state.add_release("wren", "liba", "1.1.0")
+        state.add_deployment("d1", criticality=5, windows=list(range(7)), packages={("wren", "liba"): "1.0.0"})
+        state.add_deployment("d2", criticality=2, windows=list(range(7)), packages={("wren", "liba"): "1.0.0"})
+        state.freeze("d1", 10, 12)
+        state.add_advisory("A1", "wren", "liba", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=90)
+        state.refresh_exposures(9)
+
+        for d in (10, 11, 12):
+            for fn in (make_plan, make_plan_policy):
+                plan = fn(state, d, 5)
+                _assert_rules_3_and_4(self, state, d, 5, plan)
+                self.assertEqual([u["deployment_id"] for u in plan], ["d2"])
+
+        for d in (9, 13):
+            plan = make_plan(state, d, 5)
+            _assert_rules_3_and_4(self, state, d, 5, plan)
+            self.assertEqual(sorted(u["deployment_id"] for u in plan), ["d1", "d2"])
+
+    def test_plain_vs_shared_slots_and_free_join_even_when_full(self):
+        state = FakeState3()
+        state.add_release("plain", "libz", "1.0.0")
+        state.add_release("plain", "libz", "1.1.0")
+        state.add_release("heron", "libz", "1.0")
+        state.add_release("heron", "libz", "2.0")
+        state.add_deployment("p1", criticality=2, windows=[0], packages={("plain", "libz"): "1.0.0"})
+        state.add_deployment("h1", criticality=5, windows=[0], packages={("heron", "libz"): "1.0"})
+        state.add_deployment("h2", criticality=1, windows=[0], packages={("heron", "libz"): "1.0"})
+        state.add_deployment("h3", criticality=1, windows=[0], packages={("heron", "libz"): "1.0"})
+        state.add_advisory("AP", "plain", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=80)
+        state.add_advisory("AH", "heron", "libz", [{"introduced": "1.0", "fixed": "2.0"}], severity=80)
+        state.refresh_exposures(0)
+
+        pol = make_plan_policy(state, 0, 1)
+        _assert_rules_3_and_4(self, state, 0, 1, pol)
+        self.assertEqual(sorted(u["deployment_id"] for u in pol), ["h1", "h2", "h3"])
+        self.assertEqual(_slot_cost(pol), 1)
+
+        smart = make_plan(state, 0, 1)
+        _assert_rules_3_and_4(self, state, 0, 1, smart)
+        self.assertEqual(sorted(u["deployment_id"] for u in smart), ["h1", "h2", "h3"])
+        self.assertEqual(_slot_cost(smart), 1)
+
+    def test_free_zero_net_upgrade_added_when_slots_full(self):
+        state = FakeState3()
+        for v in ("1.0", "2.0"):
+            state.add_release("heron", "libz", v)
+        state.add_deployment("d1", criticality=5, windows=[0], packages={("heron", "libz"): "1.0"})
+        state.add_deployment("d2", criticality=2, windows=[0], packages={("heron", "libz"): "1.0"})
+        state.add_advisory("A1", "heron", "libz", [{"introduced": "1.0", "fixed": "2.0"}], severity=80)
+        state.add_advisory("A2", "heron", "libz", [{"introduced": "2.0", "fixed": None}], severity=80)
+        state.add_advisory("A3", "heron", "libz", [{"introduced": "1.0", "fixed": "2.0"}], severity=90)
+        state.refresh_exposures(0)
+        plan = make_plan(state, 0, 1)
+        _assert_rules_3_and_4(self, state, 0, 1, plan)
+        self.assertEqual(sorted(u["deployment_id"] for u in plan), ["d1", "d2"])
+        self.assertEqual(_slot_cost(plan), 1)
+
+        state2 = FakeState3()
+        for v in ("1.0", "1.5", "2.0"):
+            state2.add_release("crane", "pkg", v)
+        state2.add_deployment("d1", criticality=5, windows=[0], packages={("crane", "pkg"): "1.0"})
+        state2.add_deployment("d2", criticality=1, windows=[0], packages={("crane", "pkg"): "1.5"})
+        state2.add_advisory("B1", "crane", "pkg", [{"introduced": "1.0", "fixed": "2.0"}], severity=50)
+        state2.add_advisory("B2", "crane", "pkg", [{"introduced": "2.0", "fixed": None}], severity=50)
+        state2.add_advisory("B3", "crane", "pkg", [{"introduced": "1.0", "fixed": "2.0"}], severity=90)
+        state2.refresh_exposures(0)
+
+        plan2 = make_plan(state2, 0, 1)
+        _assert_rules_3_and_4(self, state2, 0, 1, plan2)
+        self.assertEqual(sorted(u["deployment_id"] for u in plan2), ["d1", "d2"])
+        self.assertEqual(_slot_cost(plan2), 1)
+
+    def test_rules_3_and_4_slot_invariants_and_purity_random_multi_eco(self):
+        rng = random.Random(2026)
+        ecos = versions.ECOSYSTEMS
+        sample_vers = {
+            "plain": ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "2.0.0", "2.1.0"],
+            "wren": ["1.0.0-alpha.1", "1.0.0-beta.2", "1.0.0-rc.1", "1.0.0", "1.1.0-rc.1", "1.1.0"],
+            "heron": ["1.0.dev0", "1.0a1", "1.0b1", "1.0rc1", "1.0", "1.0.post1", "1!0.1"],
+            "crane": ["1.0~rc1-1", "1.0-1", "1.0-2", "1.1+dfsg1-1", "1.2-1", "1:0.1-1"],
+        }
+        alt_spell = {
+            "plain": lambda v: v,
+            "wren": lambda v: v if "+" in v else f"{v}+build.7",
+            "heron": lambda v: v if "!" in v else f"0!{v}",
+            "crane": lambda v: v if ":" in v else f"0:{v}",
+        }
+        for trial in range(30):
+            state = FakeState3()
+            pkgs = [(ecos[i % 4], f"lib{i // 2}") for i in range(10)]
+            for eco, name in pkgs:
+                for v in sample_vers[eco]:
+                    state.add_release(eco, name, v)
+                if rng.random() < 0.3:
+                    yank_v = rng.choice(sample_vers[eco][1:])
+                    state.yank(eco, name, alt_spell[eco](yank_v))
+            for d_idx in range(25):
+                did = f"d{d_idx:02}"
+                wins = sorted(rng.sample(range(7), rng.randint(1, 5)))
+                chosen = rng.sample(pkgs, rng.randint(2, 6))
+                installed = {}
+                for eco, name in chosen:
+                    raw = rng.choice(sample_vers[eco][:-1])
+                    installed[(eco, name)] = alt_spell[eco](raw) if rng.random() < 0.3 else raw
+                state.add_deployment(did, rng.randint(1, 5), wins, installed)
+                if rng.random() < 0.25:
+                    s = rng.randint(0, 15)
+                    state.freeze(did, s, s + rng.randint(0, 4))
+            for a_idx in range(24):
+                eco, name = rng.choice(pkgs)
+                vs = sample_vers[eco]
+                i0 = rng.randrange(len(vs) - 1)
+                i1 = rng.randrange(i0 + 1, len(vs))
+                state.add_advisory(
+                    f"A{a_idx:02}",
+                    eco,
+                    name,
+                    [{"introduced": vs[i0], "fixed": vs[i1]}],
+                    severity=rng.randint(10, 100),
+                    likelihood=rng.randint(0, 900),
+                    published_day=rng.randint(0, 10),
+                    exploited_day=rng.choice([None, 5]),
+                )
+            day = trial % 20
+            state.high_day = day
+            state.refresh_exposures(day)
+
+            snap_exp = {k: dict(v) for k, v in state.exposures.items()}
+            snap_pkgs = {d: dict(v["packages"]) for d, v in state.deployments.items()}
+            snap_yank = {k: set(v) for k, v in state.yanked.items()}
+            snap_frz = {k: list(v) for k, v in state.freezes.items()}
+
+            for slots in (0, 1, 3, 10, 100):
+                for fn in (make_plan, make_plan_policy):
+                    upgrades = fn(state, day, slots)
+                    _assert_rules_3_and_4(self, state, day, slots, upgrades)
+
+            self.assertEqual(state.exposures, snap_exp)
+            self.assertEqual({d: v["packages"] for d, v in state.deployments.items()}, snap_pkgs)
+            self.assertEqual(state.yanked, snap_yank)
+            self.assertEqual(state.freezes, snap_frz)
+
+    def test_concentrated_3_nonplain_packages_worst_case_performance(self):
+        rng = random.Random(42)
+        state = FakeState3()
+        pkgs = [("wren", "p0"), ("heron", "p1"), ("crane", "p2")]
+        rels_map = {
+            ("wren", "p0"): [f"1.0.{i}" for i in range(1000)],
+            ("heron", "p1"): [f"1.0.{i}" for i in range(1000)],
+            ("crane", "p2"): [f"1.0.{i}-1" for i in range(1000)],
+        }
+        for pk, rlist in rels_map.items():
+            for v in rlist:
+                state.add_release(pk[0], pk[1], v)
+        for d in range(300):
+            installed = {pk: rels_map[pk][rng.randint(0, 600)] for pk in pkgs}
+            state.add_deployment(f"d{d:03}", rng.randint(1, 5), list(range(7)), installed)
+        for a in range(600):
+            pk = pkgs[a % 3]
+            rlist = rels_map[pk]
+            i0 = rng.randint(0, 500)
+            i1 = rng.randint(i0 + 1, 999)
+            state.add_advisory(
+                f"ADV-{a:04}",
+                pk[0],
+                pk[1],
+                [{"introduced": rlist[i0], "fixed": rlist[i1]}],
+                severity=rng.randint(10, 100),
+                likelihood=rng.randint(1, 900),
+                published_day=0,
+            )
+        state.refresh_exposures(10)
+
+        t0 = time.perf_counter()
+        upgrades = make_plan(state, 14, 1000)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        _assert_rules_3_and_4(self, state, 14, 1000, upgrades)
+        self.assertLess(elapsed_ms, 600.0, f"concentrated non-plain make_plan took {elapsed_ms:.1f} ms")
+
+    def test_same_name_different_ecosystems_independent(self):
+        state = FakeState3()
+        for eco, v0, v1 in (("wren", "1.0.0", "1.1.0"), ("crane", "1.0-1", "1.1-1")):
+            state.add_release(eco, "libz", v0)
+            state.add_release(eco, "libz", v1)
+        state.add_deployment(
+            "d1",
+            criticality=3,
+            windows=[0],
+            packages={("wren", "libz"): "1.0.0", ("crane", "libz"): "1.0-1"},
+        )
+        state.add_advisory("AW", "wren", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=70)
+        state.add_advisory("AC", "crane", "libz", [{"introduced": "1.0-1", "fixed": "1.1-1"}], severity=70)
+        state.refresh_exposures(0)
+
+        plan = make_plan(state, 0, 2)
+        _assert_rules_3_and_4(self, state, 0, 2, plan)
+        self.assertEqual(
+            sorted((u["ecosystem"], u["package"], u["version"]) for u in plan),
+            [("crane", "libz", "1.1-1"), ("wren", "libz", "1.1.0")],
+        )
+        self.assertEqual(_slot_cost(plan), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
