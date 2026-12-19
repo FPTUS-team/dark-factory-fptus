@@ -20,7 +20,7 @@ EXPORT_FORMAT = "exposure-export/3"
 STAGE2_EXPORT_FORMAT = "exposure-export/2"
 STAGE1_EXPORT_FORMAT = "exposure-export/1"
 EXPORT_HMAC_SECRET = b"exposure-stage1-export-hmac-secret-v1"
-COMPACTION_THRESHOLD = 1000
+COMPACTION_THRESHOLD = 20000
 DASHBOARD_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
 
 _EXPORT_DOC_KEYS = frozenset({"format", "state", "keys", "mac"})
@@ -263,6 +263,17 @@ class ExposureApp:
 
     def get_dashboard_html(self) -> bytes:
         return self._dashboard_html
+
+    def handle_export_raw(self) -> bytes:
+        with self.lock:
+            payload = {
+                "format": EXPORT_FORMAT,
+                "state": self.state.to_dict(),
+                "keys": list(self.keys.values()),
+            }
+            canon_bytes = _canonical_json(payload).encode("utf-8")
+            mac = hmac.new(EXPORT_HMAC_SECRET, canon_bytes, hashlib.sha256).hexdigest()
+            return canon_bytes[:-1] + b',"mac":"' + mac.encode("ascii") + b'"}'
 
     def close(self) -> None:
         with self.lock:
@@ -669,6 +680,18 @@ class ExposureHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(payload)))
                 self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if method != "HEAD":
+                    self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
+            return
+        if method in ("GET", "HEAD") and parsed_path == "/_test/export":
+            try:
+                payload = self.server.app.handle_export_raw()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 if method != "HEAD":
                     self.wfile.write(payload)

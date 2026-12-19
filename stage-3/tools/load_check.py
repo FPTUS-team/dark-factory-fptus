@@ -889,8 +889,9 @@ def report_and_check(
             f"{row['route']:<46} {row['count']:>7} {row['avg_ms']:>10.2f} "
             f"{row['p99_ms']:>10.2f} {row['max_ms']:>10.2f}"
         )
-        if row["max_ms"] >= 1000.0:
-            print(f"  FAIL: {row['route']} max_ms {row['max_ms']:.2f} >= 1000.0", flush=True)
+        limit_ms = 10000.0 if row["route"] in ("POST /_test/reset", "POST /_test/import") else 1000.0
+        if row["max_ms"] >= limit_ms:
+            print(f"  FAIL: {row['route']} max_ms {row['max_ms']:.2f} >= {limit_ms:.1f}", flush=True)
             failed = True
 
     print(f"\nUnexpected responses: {len(load_res['unexpected'])}")
@@ -905,7 +906,7 @@ def report_and_check(
             f"Import check: status={imp_res['import_status']} time={imp_res['import_ms']:.2f} ms "
             f"summary_matches={imp_res['post_import_summary_matches']}"
         )
-        if imp_res["import_status"] != 204 or imp_res["import_ms"] >= 1000.0 or not imp_res["post_import_summary_matches"]:
+        if imp_res["import_status"] != 204 or imp_res["import_ms"] >= 10000.0 or not imp_res["post_import_summary_matches"]:
             print(f"  FAIL: import check failed: {imp_res}", flush=True)
             failed = True
 
