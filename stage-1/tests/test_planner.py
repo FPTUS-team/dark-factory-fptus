@@ -401,6 +401,61 @@ class PlannerTests(unittest.TestCase):
         _assert_rules_3_and_4(self, state, 14, 36, upgrades)
         self.assertLess(elapsed_ms, 400.0, f"make_plan took {elapsed_ms:.1f} ms")
 
+    def test_concentrated_3_packages_performance_and_rules(self):
+        rng = random.Random(42)
+        state = FakeState()
+        pkgs = [f"pkg-{i:03}" for i in range(3)]
+        for p in pkgs:
+            for patch in range(1000):
+                state.add_release(p, f"1.0.{patch}")
+        for d in range(300):
+            installed = {p: f"1.0.{rng.randint(0, 600)}" for p in pkgs}
+            state.add_deployment(f"d{d:03}", rng.randint(1, 5), list(range(7)), installed)
+        for a in range(600):
+            p = pkgs[a % 3]
+            i0 = rng.randint(0, 500)
+            i1 = rng.randint(i0 + 1, 999)
+            state.add_advisory(
+                f"ADV-{a:04}",
+                p,
+                [{"introduced": f"1.0.{i0}", "fixed": f"1.0.{i1}"}],
+                severity=rng.randint(10, 100),
+                likelihood=rng.randint(1, 900),
+                published_day=0,
+            )
+        state.refresh_exposures(10)
+
+        t0 = time.perf_counter()
+        upgrades = make_plan(state, 14, 1000)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        _assert_rules_3_and_4(self, state, 14, 1000, upgrades)
+        self.assertLess(elapsed_ms, 400.0, f"concentrated make_plan took {elapsed_ms:.1f} ms")
+
+    def test_overlapping_multi_range_advisory(self):
+        state = FakeState()
+        for patch in range(10):
+            state.add_release("libx", f"1.0.{patch}")
+        state.add_deployment("d1", 5, [0], {"libx": "1.0.2"})
+        state.add_advisory(
+            "A1",
+            "libx",
+            [
+                {"introduced": "1.0.0", "fixed": "1.0.5"},
+                {"introduced": "1.0.3", "fixed": "1.0.7"},
+            ],
+            severity=80,
+        )
+        state.add_advisory(
+            "A2",
+            "libx",
+            [{"introduced": "1.0.6", "fixed": "1.0.9"}],
+            severity=90,
+        )
+        state.refresh_exposures(0)
+        upgrades = make_plan(state, 0, 1)
+        _assert_rules_3_and_4(self, state, 0, 1, upgrades)
+        self.assertEqual(upgrades, [{"deployment_id": "d1", "package": "libx", "version": "1.0.9"}])
+
 
 if __name__ == "__main__":
     unittest.main()
