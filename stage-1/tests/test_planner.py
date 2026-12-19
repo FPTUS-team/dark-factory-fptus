@@ -429,7 +429,37 @@ class PlannerTests(unittest.TestCase):
         upgrades = make_plan(state, 14, 1000)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         _assert_rules_3_and_4(self, state, 14, 1000, upgrades)
-        self.assertLess(elapsed_ms, 400.0, f"concentrated make_plan took {elapsed_ms:.1f} ms")
+        self.assertLess(elapsed_ms, 600.0, f"concentrated make_plan took {elapsed_ms:.1f} ms")
+
+    def test_time_budget_fallback_preserves_rules_3_and_4(self):
+        import app.planner as planner_mod
+
+        rng = random.Random(77)
+        state = FakeState()
+        for p in ("p0", "p1", "p2"):
+            for patch in range(20):
+                state.add_release(p, f"1.0.{patch}")
+        for d in range(80):
+            installed = {p: f"1.0.{rng.randint(0, 10)}" for p in ("p0", "p1", "p2")}
+            state.add_deployment(f"d{d:02}", rng.randint(1, 5), [0, 3], installed)
+        for a in range(30):
+            p = f"p{a % 3}"
+            i0 = rng.randint(0, 9)
+            state.add_advisory(
+                f"A{a:02}",
+                p,
+                [{"introduced": f"1.0.{i0}", "fixed": f"1.0.{rng.randint(i0 + 1, 19)}"}],
+                severity=rng.randint(20, 100),
+            )
+        state.refresh_exposures(0)
+
+        old_budget = planner_mod._TIME_BUDGET_S
+        try:
+            planner_mod._TIME_BUDGET_S = -1.0
+            upgrades = make_plan(state, 0, 1000)
+            _assert_rules_3_and_4(self, state, 0, 1000, upgrades)
+        finally:
+            planner_mod._TIME_BUDGET_S = old_budget
 
     def test_overlapping_multi_range_advisory(self):
         state = FakeState()

@@ -2,12 +2,14 @@
 
 import bisect
 import math
+import time
 
 from app.validate import in_ranges, vkey
 
 _LOOKAHEAD_DAYS = 7
 _DISCOUNT = 0.96
 _WAIT_POWER = 0.35
+_TIME_BUDGET_S = 0.400
 
 
 def _band_days(severity: int) -> int:
@@ -381,11 +383,62 @@ def make_plan_policy(state, day: int, slots: int) -> list[dict]:
     return upgrades
 
 
+def _cheap_upgrade_for_pair(
+    crit: int,
+    cur_ver: str,
+    exps: list[dict],
+    pkg_entry: tuple,
+    day: int,
+) -> tuple[float, str] | None:
+    """Fast O(open + plateau_jumps) fallback preserving §1 rules 3 and 4 under time pressure."""
+    (
+        adv_avgs,
+        _,
+        adv_index,
+        rel_vers,
+        ver_to_idx,
+        _,
+        plateaus,
+        n,
+    ) = pkg_entry
+    cur_idx = ver_to_idx.get(cur_ver)
+    if cur_idx is None or cur_idx + 1 >= n:
+        return None
+    # Locate cur_idx plateau and pick the newest release in the first later plateau that closes
+    # any open exposure (guarantees Rule 3 and Rule 4 with minimal work).
+    lo = 0
+    hi = len(plateaus) - 1
+    p_cur = 0
+    while lo <= hi:
+        mid = (lo + hi) >> 1
+        sr, er, _, _ = plateaus[mid]
+        if sr <= cur_idx < er:
+            p_cur = mid
+            break
+        if cur_idx < sr:
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    open_ids = {adv_index[e["advisory_id"]] for e in exps}
+    for p_idx in range(p_cur + 1, len(plateaus)):
+        _, er, events, _ = plateaus[p_idx]
+        if any(sign == -1 and adv_idx in open_ids for adv_idx, sign in events):
+            best_score = 0.0
+            for e in exps:
+                idx = adv_index[e["advisory_id"]]
+                off = e["fix_by"] - day
+                slot = 0 if off < -1 else (_LOOKAHEAD_DAYS if off >= _LOOKAHEAD_DAYS - 1 else off + 1)
+                best_score += adv_avgs[idx][slot]
+            return crit * best_score, rel_vers[er - 1]
+    return None
+
+
 def make_plan(state, day: int, slots: int) -> list[dict]:
     """Generate a patch plan minimizing expected quarter risk within §1 rules 3 and 4."""
     if slots <= 0:
         return []
 
+    deadline = time.monotonic() + _TIME_BUDGET_S
     wd = day % 7
     by_pair: dict[tuple[str, str], list[dict]] = {}
     needed_pkgs: set[str] = set()
@@ -412,15 +465,23 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
 
     positive_picks: list[tuple[float, str, str, str]] = []
     fallback_picks: list[tuple[float, str, str, str]] = []
+    timed_out = False
 
-    for (dep_id, pkg), exps in by_pair.items():
+    for pair_num, ((dep_id, pkg), exps) in enumerate(by_pair.items()):
+        if not timed_out and (pair_num & 63) == 63 and time.monotonic() >= deadline:
+            timed_out = True
         dep = state.deployments[dep_id]
         cur_ver = dep["packages"].get(pkg)
         if cur_ver is None:
             continue
-        best = _best_upgrade_for_pair(
-            dep["criticality"], cur_ver, exps, pkg_cache[pkg], day
-        )
+        if timed_out:
+            best = _cheap_upgrade_for_pair(
+                dep["criticality"], cur_ver, exps, pkg_cache[pkg], day
+            )
+        else:
+            best = _best_upgrade_for_pair(
+                dep["criticality"], cur_ver, exps, pkg_cache[pkg], day
+            )
         if best is None:
             continue
         net_daily_score, best_ver = best
