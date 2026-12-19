@@ -1,0 +1,29 @@
+{
+  "workspace": "D:\\03_Development_Projects\\band-work\\fptus-coordinator (PC, coordinator); /Users/duongnad/band-work/fptus-reviewer (Mac, reviewer)",
+  "workspaces": [
+    "D:\\03_Development_Projects\\band-work\\fptus-coordinator",
+    "/Users/duongnad/band-work/fptus-reviewer"
+  ],
+  "sessions": 2,
+  "models": {
+    "claude-opus-5-5": {
+      "input": 926,
+      "cache_write": 1605126,
+      "cache_read": 72270941,
+      "output": 244819,
+      "first": "2026-12-19T04:29:52.793Z",
+      "last": "2026-12-19T09:09:45.876Z",
+      "sessions": 1
+    },
+    "claude-sonnet-5-5": {
+      "input": 808,
+      "cache_write": 1089945,
+      "cache_read": 61169343,
+      "output": 225842,
+      "first": "2026-12-19T04:29:55.287Z",
+      "last": "2026-12-19T09:09:40.496Z",
+      "sessions": 1
+    }
+  },
+  "note": "Merged from two `python -m harness usage` runs, one per machine with a Claude Code seat. The Antigravity builders are not covered by harness usage; see FACTORY.md."
+}

@@ -1,5 +1,5 @@
 Harness: Antigravity CLI (agy acp)
-Model: gemini-4-hydrogen
+Model: gemini-helium
 Effort: high
 Provider: Google Antigravity (cloud model, signed in with a Google account on the seat's machine)
 

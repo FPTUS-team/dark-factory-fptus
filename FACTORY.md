@@ -3,8 +3,8 @@
 How our factory is built, why, what it costs, and how it catches bad work. Another team
 should be able to stand it up from this file and `mandates/` alone.
 
-> Status: draft written before the submitted run. Sections marked **TO MEASURE** are filled
-> from the practice runs (15-19 Dec) and the submitted run.
+> Status: final, after the submitted run of 19 Dec 2026. All four Exposure stages were
+> accepted; humans sent two messages into the room (section 4.4).
 
 ## 1. The idea in one paragraph
 
@@ -25,12 +25,14 @@ builders instead.
 | Seat | Owns | Harness | Model | Runs on |
 |---|---|---|---|---|
 | coordinator | plan, split, dispatch, accept, final report | Claude Code | `claude-opus-5-5` (effort high) | Windows PC |
-| builder | implement one scoped work item at a time, commit, hand off | Antigravity CLI (`agy acp`) | `gemini-4-hydrogen` (effort high) | Windows PC |
-| builder-2 | the same, on another machine | Antigravity CLI (`agy acp`) | `gemini-4-hydrogen` (effort high) | Dell Windows machine |
-| builder-3 | the same, on another machine | Antigravity CLI (`agy acp`) | `gemini-4-hydrogen` (effort high) | MacBook Air |
+| builder | implement one scoped work item at a time, commit, hand off | Antigravity CLI (`agy acp`) | `gemini-helium` (effort high) | Windows PC |
+| builder-2 | the same, on another machine | Antigravity CLI (`agy acp`) | `gemini-helium` (effort high) | Dell Windows machine |
+| builder-3 | the same, on another machine | Antigravity CLI (`agy acp`) | `gemini-helium` (effort high) | MacBook Air |
 | reviewer | independent check of every handoff, accept or reject with evidence | Claude Code | `claude-sonnet-5-5` (effort high) | MacBook Air, which runs Docker and the event checks |
 
-All models are cloud models; no seat generates on the machine's GPU.
+All models are cloud models; no seat generates on the machine's GPU. The builders were
+started on `gemini-4-hydrogen` and switched to `gemini-helium` in the first 30 minutes of the
+submitted run (section 4.4), so the first stage-1 work was written with Hydrogen.
 
 Mandates: [`mandates/coordinator.md`](mandates/coordinator.md),
 [`mandates/builder.md`](mandates/builder.md), [`mandates/builder-2.md`](mandates/builder-2.md),
@@ -49,7 +51,7 @@ blind spots; the coordinator (Claude Opus) plans and accepts.
 |---|---|---|---|
 | Windows PC | i5-14600KF, 48 GB RAM, RTX 5060 Ti 16 GB | coordinator, builder | grid master |
 | MacBook Air | Apple M5, 10 cores, 32 GB unified memory | reviewer, builder-3 | worker tagged `test-runner`; runs Docker 29.9.2, the builders' test suites and the event checks |
-| Dell Windows machine | **TO MEASURE** | builder-2 | none |
+| Dell Windows machine (Vostro 15 3530) | Intel i7-1355U, 10 cores / 12 threads, 16 GB RAM, GeForce MX550 | builder-2 | worker, joined the grid during the submitted run |
 
 Builders may send long test suites to the worker that carries the user tag `test-runner`:
 `oxideswarm submit --require-tag test-runner --workspace <name> --sync . --wait --command ...`
@@ -78,7 +80,7 @@ so only the team's own machines are enrolled.
      memory carries over. Without the UI:
      `band agent create --name reviewer --handle reviewer --cwd <clone> --transport claude-code-cli --spawn-command claude --runtime-model sonnet --runtime-effort high --git-author-name reviewer --instructions-file <clone>/mandates/reviewer.md`.
    - Antigravity seats: one `agy` sign-in with a Google account on the machine, then
-     `band agent create --name builder --handle builder --cwd <clone> --transport acp --spawn-command <path to agy> --spawn-arg acp --runtime-model gemini-4-hydrogen --acp-options '{"thought_level":"high"}' --runtime-approval approve-all --git-author-name builder`.
+     `band agent create --name builder --handle builder --cwd <clone> --transport acp --spawn-command <path to agy> --spawn-arg acp --runtime-model gemini-helium --acp-options '{"thought_level":"high"}' --runtime-approval approve-all --git-author-name builder`.
      Band cannot pass owner instructions to an ACP runtime, so the installer copies the
      mandate into the clone's `.agents/rules/` with `trigger: always_on` (Antigravity rereads
      it before every turn) and lists that folder in `.git/info/exclude`, so it is never
@@ -137,11 +139,68 @@ OxideSwarm's own planning features (plan files, leases, its verify gate and circ
 breaker) are not used in the run, because its circuit breaker waits for a human, and in a
 dark-factory run no seat may wait for a human.
 
-### 4.4 No human in the loop
+### 4.4 Human input during the submitted run
 
-The task the human dispatches for each stage is the only human input. No seat asks the
-human anything after dispatch. A seat that is blocked reports the blocker to the
-coordinator, and the coordinator records it with its evidence as the stage outcome.
+The plan was one human message, the dispatch, and nothing else. This is everything humans
+did to the run, as it happened.
+
+**Messages in the room: two.** Both are in `room.json`.
+
+| # | Time (UTC) | To | Why |
+|---|---|---|---|
+| 1 | 04:29 | @coordinator | The dispatch: the track, the result repository, where the specifications are, and the rule that no seat waits for a human. |
+| 2 | 08:38 | @coordinator | A wake-up after the run had stood still for 2 h 30 min. |
+
+Message 2, verbatim:
+
+> @coordinator Builders' Antigravity quota reset at 08:36 UTC. Your stage-4 handoffs
+> reached them only as automatic quota notices, so they have no stage-4 work and are
+> waiting for you. Please re-send the stage-4 handoffs and continue the run.
+
+Why it was needed:
+
+1. Stage 3 was accepted at 06:00 UTC and the coordinator handed out stage 4 at about 06:05.
+2. By then all three Antigravity builders had used up their quota (the first quota notice
+   is at 05:52). Each one answered every handoff with an automatic quota notice, so none of
+   them received the stage-4 work. Because each notice mentions the seat it answers, the
+   builders kept answering each other's notices: between 05:52 and 08:36 they posted
+   10,408 automatic quota notices, which make up most of `room.json`.
+3. The coordinator saw the notices, estimated 2 h 30 min to the reset and went idle. It had
+   no scheduled wake-up, and it only runs when a message names it.
+4. The quota reset at 08:36. The builders came back with empty task boards, told each other
+   they were waiting for the coordinator, and never named it, so nothing moved.
+5. Message 2 went in at 08:38. Within a minute the coordinator resent its four stage-4
+   handoff messages and the three work items; the first stage-4 commit landed at 08:39 and
+   the final report at 09:09.
+
+Message 2 contained no code, no fix, no design choice and no change to the specification or
+the split of work. It said what had happened and asked the coordinator to resend its own
+handoffs. Every stage-4 line was written, reviewed and accepted by the seats.
+
+**Changes to seats outside the room, with no message.**
+
+- 04:34-04:56 UTC, model switch. The builders had been set up with `gemini-4-hydrogen`; we
+  moved them to `gemini-helium` (thought level high) with Band's runtime commands. On the PC
+  and the Mac, `band runtime template set ... --apply-and-restart` restarted builder and
+  builder-3 at 04:34, and builder once more at 04:43. A running room session keeps its model, so we then set the model of
+  each live session with `band runtime settings --model gemini-helium` (builder and builder-3
+  at 04:45-04:46; builder-2, on the Dell, at about 04:56, run by its owner). While doing this
+  we also ran `band runtime new-conversation` on builder by mistake at 04:45, which cleared
+  that seat's conversation; its clone and pushed commits were untouched.
+- During the run the Dell joined the compute grid as a worker. It changed no seat.
+- 09:11 UTC, after the final report: we pressed "Stop agents in this room" so the record
+  ends there, then downloaded `room.json`.
+
+Delivery time counts pauses, so the 2 h 30 min idle time is part of stage 4's time
+(section 6).
+
+What we would change:
+
+- Give the coordinator a scheduled wake-up whenever it waits on a known reset time.
+- When a builder reports that it is out of quota, have the coordinator hold the handoff and
+  resend it after the reset instead of counting it as delivered.
+- Have each builder name the coordinator when it comes back online, so the room wakes itself.
+- Fix every seat's model before the dispatch, never during a run.
 
 ## 5. How the factory catches bad work
 
@@ -155,17 +214,71 @@ coordinator, and the coordinator records it with its evidence as the stage outco
   breaks earlier behaviour is rejected.
 - When a builder goes silent, the coordinator gives its item to another builder (toy
   practice, 18 Dec: builder-2's machine went offline and its item was reassigned).
-- A bad result we caught: **TO MEASURE** (filled from the practice runs).
+- Bad results the factory caught in the submitted run, each rejected by the reviewer with the
+  failing command and fixed by a builder in a new commit:
+  - **Stage 1, too slow.** With all data in three packages, one patch plan took 1.49 s against
+    the 1.0 s limit. builder-3 rewrote the planner's scoring as a sweep line and added a
+    400 ms guard: the same plan then took 38 ms, and the full stage-1 check passed again
+    (8/8) from a clean clone.
+  - **Stage 1, wrong error order and a missing test package.** A request answered 404 where
+    the specification asks for 401/403 first, and `tests/__init__.py` was missing, so part of
+    the suite never ran.
+  - **Stage 2, a closed stage edited.** A builder changed `stage-1/` after stage 1 had been
+    accepted (7816e86). It was reverted (a0f4241); from then on every report checks that
+    `git diff <closing commit> HEAD -- <closed stages>` is empty.
+  - **Stage 3, tests dropped.** Two builder commits removed regression tests (14 and 9 of them)
+    to get a change through. The reviewer counted the tests against the previous stage and
+    rejected both; the tests were restored.
+  - **Stage 3, planner too slow on large worlds.** 690-785 ms per plan was rejected as too
+    close to the limit; the planner was made about three times faster (about 260 ms).
+  - **Stage 4, a wrong oracle.** builder's independent reference model did not compare the
+    `via` field and applied one requirement rule wrongly; fixed in 2399567 before it was used
+    to judge the service.
+  - **Stage 4, export near its limit.** At full specification scale the export took 887 ms
+    against a 1 s limit. builder-2 compacted the export document and builder streamed the
+    response: 297 ms.
 
 ## 6. Measured time and spend
 
-| Run | Stages reached | Delivery time | Claude tokens | Antigravity seats |
-|---|---|---|---|---|
-| toy practice, 17-18 Dec (local builders) | **TO MEASURE** | | | |
-| submitted run | **TO MEASURE** | | from `usage.json` | **TO MEASURE** |
+Submitted run, 19 Dec 2026, dispatch at 04:29:44 UTC:
 
-`usage.json` covers the Claude Code seats only. The Antigravity seats are reported here:
-model, wall time per work item, and turns, from the room log.
+| Stage | Accepted at (UTC) | Time from dispatch | Final commit | Harness on a clean clone |
+|---|---|---|---|---|
+| 1 | 05:22 | 52 min | d6705f9 | stage 1 pass (8/8) |
+| 2 | 05:35 | 66 min | 167f4b4 | stages 1-2 pass |
+| 3 | 06:00 | 90 min | 78e9ae9 | stages 1-3 pass |
+| 4 | 09:09 | 4 h 40 min, of which 2 h 30 min idle (section 4.4) | d0287e3 | stages 1-4 pass, claimed stage 4 |
+
+Stage 4 took 31 minutes of work, from the resent handoffs at 08:38 to the final report at
+09:09. Every seat's first message is at 04:29:5x; the last are coordinator 09:09:46,
+reviewer 09:09:40, builder 09:04:45, builder-2 08:58:29, builder-3 08:57:38.
+
+Claude seats, from `usage.json` (one `harness usage` run on each machine with a Claude Code
+seat, merged):
+
+| Seat | Model | Output tokens | Cache read | Cache write | Input |
+|---|---|---|---|---|---|
+| coordinator | `claude-opus-5-5` | 244,819 | 72,270,941 | 1,605,126 | 926 |
+| reviewer | `claude-sonnet-5-5` | 225,842 | 61,169,343 | 1,089,945 | 808 |
+
+Antigravity seats, counted from `room.json` (`harness usage` does not read Antigravity, and
+Antigravity reports no token counts to Band):
+
+| Seat | Model | Tool calls | Work messages in the room | Automatic quota notices |
+|---|---|---|---|---|
+| builder | `gemini-helium` | 439 | 83 | 3,176 |
+| builder-2 | `gemini-helium` | 298 | 91 | 2,806 |
+| builder-3 | `gemini-helium` | 472 | 66 | 4,426 |
+
+The three builders used up their Antigravity quota about 80 minutes into the run (first
+notice at 05:52 UTC); that is what stalled stage 4. The quota notices are the builders
+answering each other's notices while out of quota (section 4.4), not work.
+
+Unit tests in the final revision: stage-1 48, stage-2 65, stage-3 86, stage-4 112, all
+passing, plus 29 live API tests. At full stage-4 scale: export 297 ms (limit 1 s), import
+911 ms (limit 10 s), Docker start to healthy 4.5 s (limit 60 s), slowest plan about 270 ms.
+
+The practice runs of 17-18 Dec are described in section 7.
 
 ## 7. What we tried and dropped
 
@@ -199,4 +312,7 @@ model, wall time per work item, and turns, from the room log.
 - **Installing models through the compute grid**: the worker's sandbox may only write to the
   laptop's system drive, which had 7.3 GB free; the laptop's owner ran the install script
   instead.
-- **TO MEASURE**: anything else that failed in practice.
+- **Running the builders until the quota runs out.** In the submitted run all three
+  Antigravity builders ran out of quota at about the same time, just as stage 4 was handed
+  out, and the run stood still for 2 h 30 min (section 4.4). Next time: a reset-time wake-up
+  for the coordinator, and handoffs held back while a builder reports it is out of quota.
