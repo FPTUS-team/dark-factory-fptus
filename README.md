@@ -60,7 +60,7 @@ The exact port and any settings are in that stage's `RUN.md`.
 | Stages completed | **4 of 4**: harness on a clean clone, stages 1-4 pass, claimed stage 4 |
 | Delivery time | 4 h 40 min from the dispatch to the final report, including 2 h 30 min idle while the builders' quota reset; stages 1-3 in 90 min, stage 4 in 31 min of work |
 | Spend | Claude output tokens: Opus 244,819, Sonnet 225,842 (`usage.json`); Antigravity: 1,209 builder tool calls (section 6 of `FACTORY.md`) |
-| Video | https://youtu.be/X5CEzmWiA9I |
+| Video | https://youtu.be/ID0vqkYKAL4 |
 
 ## Rules we kept
 
