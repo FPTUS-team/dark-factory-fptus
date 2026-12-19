@@ -1199,6 +1199,11 @@ class ExposureStage1ApiTests(unittest.TestCase):
             ],
         )
 
+        # Ecosystem query filter while wren exposure is open
+        st, data, _ = raw_http("GET", "/exposures?ecosystem=wren", token=OPS_TOKEN)
+        self.assertEqual(st, 200)
+        self.assertEqual([e["advisory_id"] for e in data["exposures"]], ["A-wren"])
+
         # Rescanning heron "0!2" keeps same opened_day and fix_by, updates version text
         self.assertEqual(
             self.scan("d1", [{"ecosystem": "heron", "package": "libh", "version": "0!2"}], 4)[0],
@@ -1214,10 +1219,7 @@ class ExposureStage1ApiTests(unittest.TestCase):
         self.assertEqual(exp_h["opened_day"], 1)
         self.assertEqual(exp_h["fix_by"], 8)
 
-        # Ecosystem query filter and invalid values
-        st, data, _ = raw_http("GET", "/exposures?ecosystem=wren", token=OPS_TOKEN)
-        self.assertEqual(st, 200)
-        self.assertEqual([e["advisory_id"] for e in data["exposures"]], ["A-wren"])
+        # Invalid ecosystem query values -> 422
         for bad in ("pip", ""):
             q = urllib.parse.urlencode({"ecosystem": bad})
             st, data, _ = raw_http("GET", f"/exposures?{q}", token=OPS_TOKEN)
@@ -1310,12 +1312,15 @@ class ExposureStage1ApiTests(unittest.TestCase):
             [{"deployment_id": "d2", "ecosystem": "plain", "package": "libz", "version": "2.0.0"}],
         )
 
-        # Day 14: freeze expired -> d1 is eligible and upgraded
+        # Day 14: freeze expired -> d1 is eligible and upgraded (d2 also still running 1.0.0)
         st, p14, _ = self.plan(14, 5)
         self.assertEqual(st, 201)
         self.assertEqual(
             p14["plan"]["upgrades"],
-            [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "2.0.0"}],
+            [
+                {"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "2.0.0"},
+                {"deployment_id": "d2", "ecosystem": "plain", "package": "libz", "version": "2.0.0"},
+            ],
         )
 
     def test_plan_slot_sharing_crane_and_plain(self) -> None:

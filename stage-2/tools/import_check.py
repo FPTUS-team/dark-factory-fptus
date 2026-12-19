@@ -49,11 +49,14 @@ def _clean_env(port: int, data_dir: str) -> dict[str, str]:
     return env
 
 
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _wait_health(base_url: str, timeout_s: float = 15.0) -> None:
     deadline = time.perf_counter() + timeout_s
     while time.perf_counter() < deadline:
         try:
-            with urllib.request.urlopen(f"{base_url}/health", timeout=1.0) as resp:
+            with _OPENER.open(f"{base_url}/health", timeout=1.0) as resp:
                 if resp.status == 200:
                     return
         except Exception:
@@ -84,7 +87,7 @@ def _req(
             data = json.dumps(body, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
+        with _OPENER.open(req, timeout=10.0) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
