@@ -1,4 +1,4 @@
-"""Version parsing, range matching, and shared validation helpers for Exposure Stage 2."""
+"""Version parsing, range matching, and shared validation helpers for Exposure Stage 3."""
 
 from functools import lru_cache
 import re
@@ -110,6 +110,20 @@ def require_version(val, eco: str = "plain", field: str = "version") -> str:
     except ValueError as exc:
         raise fail(f"invalid {field}: {exc}") from exc
     return val
+
+
+def require_range(val, eco: str = "plain", name: str = "range") -> dict:
+    """Validate a single {introduced, fixed} range in eco."""
+    require_dict_keys(val, {"introduced", "fixed"}, name=name)
+    intro = val["introduced"]
+    fixed = val["fixed"]
+    if intro is not None:
+        require_version(intro, eco, "introduced")
+    if fixed is not None:
+        require_version(fixed, eco, "fixed")
+    if intro is not None and fixed is not None and not versions.older(eco, intro, fixed):
+        raise fail("range introduced must be older than fixed")
+    return {"introduced": intro, "fixed": fixed}
 
 
 def require_windows(val, field: str = "windows") -> list[int]:

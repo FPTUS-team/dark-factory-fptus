@@ -1,4 +1,4 @@
-"""Black-box HTTP API conformance suite for Exposure Stage 2.
+"""Black-box HTTP API conformance suite for Exposure Stage 3.
 
 Runs only when ``BASE_URL`` is set in the environment (e.g.
 ``BASE_URL=http://127.0.0.1:8080``). Uses only the Python standard library.
@@ -143,12 +143,15 @@ class ExposureStage1ApiTests(unittest.TestCase):
         day: int,
         *,
         ecosystem: str | None = None,
+        requires: list[dict] | None = None,
         token: str = FEED_TOKEN,
         key: str | None = None,
     ) -> tuple[int, dict | list | None, bytes]:
         body: dict = {"package": package, "version": version, "day": day}
         if ecosystem is not None:
             body["ecosystem"] = ecosystem
+        if requires is not None:
+            body["requires"] = requires
         return raw_http(
             "POST",
             "/releases",
@@ -1370,6 +1373,157 @@ class ExposureStage1ApiTests(unittest.TestCase):
             "exposures",
         ):
             self.assertIn(f'data-testid="{testid}"', html)
+
+    # ------------------------------------------------------------------
+    # 9. Stage 3: requires, via, co-upgrade plans, as_of history
+    # ------------------------------------------------------------------
+    def test_requires_and_via_graph(self) -> None:
+        # Release without requires always returns requires: []
+        st, r0, _ = self.release("libz", "1.0.0", 0)
+        self.assertEqual(st, 201)
+        self.assertEqual(r0["release"]["requires"], [])
+
+        # Invalid requires -> 422
+        st, data, _ = self.release(
+            "app", "1.0.0", 0,
+            requires=[{"package": "app", "range": {"introduced": None, "fixed": None}}],
+        )
+        self.assert_error(st, data, 422, "validation_failed")
+        st, data, _ = self.release(
+            "app", "1.0.0", 0,
+            requires=[{"package": "libz", "range": {"introduced": "2.0.0", "fixed": "1.0.0"}}],
+        )
+        self.assert_error(st, data, 422, "validation_failed")
+        st, data, _ = self.release(
+            "app", "1.0.0", 0,
+            requires=[
+                {"package": "libz", "range": {"introduced": None, "fixed": None}},
+                {"package": "libz", "range": {"introduced": "1.0.0", "fixed": None}},
+            ],
+        )
+        self.assert_error(st, data, 422, "validation_failed")
+
+        reqs = [{"package": "libz", "range": {"introduced": "1.0.0", "fixed": "2.0.0"}}]
+        st, r_api, _ = self.release("api", "1.0.0", 0, requires=reqs)
+        self.assertEqual(st, 201)
+        self.assertEqual(r_api["release"]["requires"], reqs)
+        self.assertEqual(self.release("worker", "1.0.0", 0, requires=reqs)[0], 201)
+        self.assertEqual(
+            self.advisory("A1", "libz", [{"introduced": "1.0.0", "fixed": "2.0.0"}], 80, 100, 0)[0],
+            201,
+        )
+        self.assertEqual(
+            self.scan(
+                "d1",
+                [
+                    {"package": "api", "version": "1.0.0"},
+                    {"package": "worker", "version": "1.0.0"},
+                    {"package": "libz", "version": "1.0.0"},
+                ],
+                0,
+            )[0],
+            200,
+        )
+        st, data, _ = raw_http("GET", "/exposures", token=OPS_TOKEN)
+        self.assertEqual(st, 200)
+        self.assertEqual(data["exposures"][0]["via"], ["api", "worker"])
+
+    def test_plan_respects_requirements_and_co_upgrade(self) -> None:
+        # Spec example: libz 1.0.0, 1.1.0, 2.0.0; api & worker require libz < 1.1.0 at 1.0.0;
+        # api 2.0.0 requires >= 1.1.0; worker 2.0.0 requires [1.1.0, 2.0.0)
+        for v in ("1.0.0", "1.1.0", "2.0.0"):
+            self.assertEqual(self.release("libz", v, 0)[0], 201)
+        self.assertEqual(
+            self.release("api", "1.0.0", 0, requires=[{"package": "libz", "range": {"introduced": None, "fixed": "1.1.0"}}])[0],
+            201,
+        )
+        self.assertEqual(
+            self.release("api", "2.0.0", 0, requires=[{"package": "libz", "range": {"introduced": "1.1.0", "fixed": None}}])[0],
+            201,
+        )
+        self.assertEqual(
+            self.release("worker", "1.0.0", 0, requires=[{"package": "libz", "range": {"introduced": None, "fixed": "1.1.0"}}])[0],
+            201,
+        )
+        self.assertEqual(
+            self.release("worker", "2.0.0", 0, requires=[{"package": "libz", "range": {"introduced": "1.1.0", "fixed": "2.0.0"}}])[0],
+            201,
+        )
+        self.assertEqual(
+            self.advisory("A1", "libz", [{"introduced": None, "fixed": "1.1.0"}], 80, 100, 0)[0],
+            201,
+        )
+        self.assertEqual(
+            self.scan(
+                "d1",
+                [
+                    {"package": "libz", "version": "1.0.0"},
+                    {"package": "api", "version": "1.0.0"},
+                    {"package": "worker", "version": "1.0.0"},
+                ],
+                0,
+            )[0],
+            200,
+        )
+        # With 2 slots, no valid set fits (must move api, worker, and libz together)
+        st, p2, _ = self.plan(0, 2)
+        self.assertEqual(st, 201)
+        self.assertEqual(p2["plan"]["upgrades"], [])
+
+        # With 3 slots on day 3 (d1 in window [0, 3]), must move api->2.0.0, worker->2.0.0, libz->1.1.0 (NOT 2.0.0!)
+        st, p3, _ = self.plan(3, 3)
+        self.assertEqual(st, 201)
+        by_pkg = {u["package"]: u["version"] for u in p3["plan"]["upgrades"]}
+        self.assertEqual(by_pkg, {"api": "2.0.0", "worker": "2.0.0", "libz": "1.1.0"})
+
+    def test_as_of_exposures_summary_deployments_and_validation(self) -> None:
+        self.assertEqual(self.release("libz", "1.0.0", 0)[0], 201)
+        self.assertEqual(self.release("libz", "2.0.0", 0)[0], 201)
+        self.assertEqual(
+            self.advisory("A1", "libz", [{"introduced": "1.0.0", "fixed": "2.0.0"}], 80, 100, 0)[0],
+            201,
+        )
+        self.assertEqual(self.scan("d1", [{"package": "libz", "version": "1.0.0"}], 0)[0], 200)
+        # Day 2: change d1 criticality 3 -> 5
+        self.assertEqual(self.change("d1", {"day": 2, "criticality": 5})[0], 200)
+        # Day 3: fix d1 -> 2.0.0
+        self.assertEqual(self.scan("d1", [{"package": "libz", "version": "2.0.0"}], 3)[0], 200)
+
+        # as_of=1: still open with old criticality (3 * 80 = 240), last_scan_day=0
+        st, s1, _ = raw_http("GET", "/summary?as_of=1", token=OPS_TOKEN)
+        self.assertEqual(st, 200)
+        self.assertEqual(s1, {"day": 1, "open_exposures": 1, "overdue": 0, "exploited_open": 0, "risk": 240})
+
+        st, e1, _ = raw_http("GET", "/exposures?as_of=1", token=OPS_TOKEN)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(e1["exposures"]), 1)
+        self.assertEqual(e1["exposures"][0]["version"], "1.0.0")
+        self.assertEqual(e1["exposures"][0]["via"], ["libz"])
+
+        st, d1, _ = raw_http("GET", "/deployments/d1?as_of=1", token=T1_TOKEN)
+        self.assertEqual(st, 200)
+        self.assertEqual(d1["deployment"]["criticality"], 3)
+        self.assertEqual(d1["deployment"]["last_scan_day"], 0)
+        self.assertEqual(d1["deployment"]["packages"][0]["version"], "1.0.0")
+
+        # as_of=2: criticality changed to 5 (5 * 80 = 400)
+        st, s2, _ = raw_http("GET", "/summary?as_of=2", token=OPS_TOKEN)
+        self.assertEqual(st, 200)
+        self.assertEqual(s2["risk"], 400)
+
+        # as_of=3: closed
+        st, s3, _ = raw_http("GET", "/summary?as_of=3", token=OPS_TOKEN)
+        self.assertEqual(st, 200)
+        self.assertEqual(s3["open_exposures"], 0)
+
+        # as_of above high_day or malformed -> 422
+        for bad in ("4", "-1", "abc"):
+            st, data, _ = raw_http("GET", f"/summary?as_of={bad}", token=OPS_TOKEN)
+            self.assert_error(st, data, 422, "validation_failed")
+            st, data, _ = raw_http("GET", f"/exposures?as_of={bad}", token=OPS_TOKEN)
+            self.assert_error(st, data, 422, "validation_failed")
+            st, data, _ = raw_http("GET", f"/deployments/d1?as_of={bad}", token=OPS_TOKEN)
+            self.assert_error(st, data, 422, "validation_failed")
 
 
 if __name__ == "__main__":
