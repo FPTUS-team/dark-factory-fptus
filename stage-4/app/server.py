@@ -283,6 +283,7 @@ class ExposureApp:
         self.lock = threading.Lock()
         self.state = State.empty()
         self.keys: dict[tuple[str, str], dict] = {}
+        self._keys_canon_bytes: dict[tuple[str, str], bytes] = {}
         self.gen = 0
         self.journal_count = 0
         self._journal_file = None
@@ -295,12 +296,22 @@ class ExposureApp:
 
     def handle_export_raw(self) -> bytes:
         with self.lock:
-            payload = {
-                "format": EXPORT_FORMAT,
-                "state": self.state.to_dict(),
-                "keys": list(self.keys.values()),
-            }
-            canon_bytes = _canonical_json(payload).encode("utf-8")
+            cache = self._keys_canon_bytes
+            if len(cache) != len(self.keys):
+                for ck, entry in self.keys.items():
+                    if ck not in cache:
+                        cache[ck] = _canonical_json(entry).encode("utf-8")
+            keys_bytes = b",".join(cache[ck] for ck in self.keys)
+            state_bytes = _canonical_json(self.state.to_dict()).encode("utf-8")
+            canon_bytes = (
+                b'{"format":"'
+                + EXPORT_FORMAT.encode("ascii")
+                + b'","keys":['
+                + keys_bytes
+                + b'],"state":'
+                + state_bytes
+                + b"}"
+            )
             mac = hmac.new(EXPORT_HMAC_SECRET, canon_bytes, hashlib.sha256).hexdigest()
             return canon_bytes[:-1] + b',"mac":"' + mac.encode("ascii") + b'"}'
 
@@ -351,13 +362,17 @@ class ExposureApp:
             self.gen = snap.get("gen", 0)
             self.state = State.from_dict(snap["state"])
             self.keys = {}
+            self._keys_canon_bytes = {}
             for item in snap.get("keys", []):
                 caller, key = _validate_key_entry(item)
-                self.keys[(caller, key)] = item
+                ck = (caller, key)
+                self.keys[ck] = item
+                self._keys_canon_bytes[ck] = _canonical_json(item).encode("utf-8")
         else:
             self.gen = 0
             self.state = State.empty()
             self.keys = {}
+            self._keys_canon_bytes = {}
 
         if os.path.exists(self.journal_path):
             with open(self.journal_path, "rb") as f:
@@ -402,7 +417,7 @@ class ExposureApp:
                     raise ValueError(f"Unknown route in journal: {method} {path}")
                 route_name, _ = matched
                 status, response = _execute_keyed_step_fg(route_name, self.state, path_id, body, caller=caller)
-                self.keys[(caller, key)] = {
+                key_entry = {
                     "caller": caller,
                     "key": key,
                     "method": method,
@@ -411,6 +426,8 @@ class ExposureApp:
                     "status": status,
                     "response": response,
                 }
+                self.keys[(caller, key)] = key_entry
+                self._keys_canon_bytes[(caller, key)] = _canonical_json(key_entry).encode("utf-8")
                 self.journal_count += 1
             if valid_end != len(raw):
                 with open(self.journal_path, "r+b") as f:
@@ -463,6 +480,7 @@ class ExposureApp:
             new_state = State.from_reset(body)
             self.state = new_state
             self.keys = {}
+            self._keys_canon_bytes = {}
             self.gen += 1
             self._write_snapshot_and_truncate_journal()
             return 204, None
@@ -516,6 +534,9 @@ class ExposureApp:
                 raise ApiError(422, "validation_failed", "invalid export state") from exc
             self.state = new_state
             self.keys = new_keys
+            self._keys_canon_bytes = {
+                ck: _canonical_json(item).encode("utf-8") for ck, item in new_keys.items()
+            }
             self.gen += 1
             self._write_snapshot_and_truncate_journal()
             return 204, None
@@ -599,7 +620,7 @@ class ExposureApp:
             "path_id": path_id,
             "body": body,
         }
-        self.keys[(caller, idem_key)] = {
+        key_entry = {
             "caller": caller,
             "key": idem_key,
             "method": method,
@@ -608,6 +629,8 @@ class ExposureApp:
             "status": status,
             "response": response,
         }
+        self.keys[(caller, idem_key)] = key_entry
+        self._keys_canon_bytes[(caller, idem_key)] = _canonical_json(key_entry).encode("utf-8")
         self._append_journal_entry(journal_entry)
         return status, response
 

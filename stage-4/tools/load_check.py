@@ -452,7 +452,7 @@ def run_load(
                 "adv",
             )
             if st_adv == 201:
-                published_advs[adv_body["advisory_id"]] = adv_body
+                published_advs[adv_body["advisory_id"]] = dict(adv_body)
 
         # Flag ~10% of advisories exploited (with `since` on half when day > pub_day)
         for aid in exploit_by_day.get(day, ()):
