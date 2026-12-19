@@ -1,4 +1,4 @@
-"""Unit and invariant tests for the Stage 3 patch planner (with requirements)."""
+"""Unit and invariant tests for the Stage 4 patch planner (with revisions & acceptances)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def _fix_by(opened_day: int, severity: int) -> int:
 
 
 class FakeState3:
-    """Minimal State matching the Stage 3 module contract."""
+    """Minimal State matching the Stage 4 module contract (compatible with Stage 3 tests)."""
 
     def __init__(self) -> None:
         self.high_day = 0
@@ -33,8 +33,20 @@ class FakeState3:
         self.freezes: dict[str, list[tuple[int, int]]] = {}
         self.advisories: dict[str, dict] = {}
         self.advisories_by_package: dict[tuple[str, str], list[str]] = {}
+        self.acceptances: dict[tuple[str, str], list[tuple[int, int]]] = {}
         self.exposures: dict[tuple[str, str], dict] = {}
         self.plans: dict[int, dict] = {}
+
+    def accepted_on(self, dep_id: str, adv_id: str, day: int) -> int | None:
+        best = None
+        for start, until in self.acceptances.get((dep_id, adv_id), ()):
+            if start <= day <= until:
+                if best is None or until > best:
+                    best = until
+        return best
+
+    def accept(self, dep_id: str, adv_id: str, start: int, until: int) -> None:
+        self.acceptances.setdefault((dep_id, adv_id), []).append((start, until))
 
     def needs(self, pk: tuple[str, str], version_text: str) -> list[tuple[tuple[str, str], dict]]:
         return self.requires.get((pk, versions.canon(pk[0], version_text)), [])
@@ -51,6 +63,8 @@ class FakeState3:
         return False
 
     def weight(self, exposure: dict, day: int) -> int:
+        if self.accepted_on(exposure["deployment_id"], exposure["advisory_id"], day) is not None:
+            return 0
         dep = self.deployments[exposure["deployment_id"]]
         adv = self.advisories[exposure["advisory_id"]]
         exp_day = adv["exploited_day"]
@@ -113,6 +127,8 @@ class FakeState3:
         likelihood: int = 100,
         published_day: int = 0,
         exploited_day: int | None = None,
+        amended_day: int | None = None,
+        withdrawn_day: int | None = None,
     ) -> None:
         pk = (ecosystem, package)
         self.advisories[advisory_id] = {
@@ -124,8 +140,35 @@ class FakeState3:
             "likelihood": likelihood,
             "published_day": published_day,
             "exploited_day": exploited_day,
+            "amended_day": amended_day,
+            "withdrawn_day": withdrawn_day,
         }
-        self.advisories_by_package.setdefault(pk, []).append(advisory_id)
+        if withdrawn_day is None:
+            self.advisories_by_package.setdefault(pk, []).append(advisory_id)
+
+    def amend_advisory(
+        self,
+        advisory_id: str,
+        day: int,
+        ranges: list[dict] | None = None,
+        severity: int | None = None,
+    ) -> None:
+        adv = self.advisories[advisory_id]
+        if ranges is not None:
+            adv["ranges"] = list(ranges)
+        if severity is not None:
+            adv["severity"] = severity
+        adv["amended_day"] = day
+        self.refresh_exposures(day)
+
+    def withdraw_advisory(self, advisory_id: str, day: int) -> None:
+        adv = self.advisories[advisory_id]
+        adv["withdrawn_day"] = day
+        pk = (adv["ecosystem"], adv["package"])
+        lst = self.advisories_by_package.get(pk)
+        if lst and advisory_id in lst:
+            lst.remove(advisory_id)
+        self.refresh_exposures(day)
 
     def refresh_exposures(self, day: int) -> None:
         old = dict(self.exposures)
@@ -135,11 +178,14 @@ class FakeState3:
                 eco, pkg = pk
                 for adv_id in self.advisories_by_package.get(pk, ()):
                     adv = self.advisories[adv_id]
+                    if adv.get("withdrawn_day") is not None:
+                        continue
                     if versions.in_ranges(eco, ver, adv["ranges"]):
                         key = (dep_id, adv_id)
                         if key in old:
                             exp = dict(old[key])
                             exp["version"] = ver
+                            exp["fix_by"] = _fix_by(exp["opened_day"], adv["severity"])
                         else:
                             exp = {
                                 "deployment_id": dep_id,
@@ -213,6 +259,8 @@ def _assert_rules_3_and_4(
 
     if taken < slots:
         for (dep_id, adv_id), exp in sorted(state.exposures.items()):
+            if state.accepted_on(dep_id, adv_id, day) is not None:
+                continue
             pk = (exp["ecosystem"], exp["package"])
             if (dep_id, pk) in seen_pairs:
                 continue
@@ -860,6 +908,177 @@ class Stage3PlannerTests(unittest.TestCase):
             self.assertLessEqual(elapsed_ms, 500.0, f"77k world forced-timeout took {elapsed_ms:.1f} ms")
         finally:
             planner_mod._TIME_BUDGET_S = old_budget
+
+
+class Stage4PlannerTests(unittest.TestCase):
+    def test_rule4_ignores_accepted_exposure_slot_may_stay_unused(self):
+        state = FakeState3()
+        state.add_release("plain", "libz", "1.0.0")
+        state.add_release("plain", "libz", "1.1.0")
+        state.add_deployment("d1", 5, [0], {("plain", "libz"): "1.0.0"})
+        state.add_advisory("A1", "plain", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=90)
+        state.refresh_exposures(0)
+        state.accept("d1", "A1", 0, 20)
+
+        for fn in (make_plan_policy, make_plan):
+            plan = fn(state, 0, 3)
+            _assert_rules_3_and_4(self, state, 0, 3, plan)
+            self.assertEqual(plan, [])
+
+        # Boundary: until == day is still accepted; day + 1 is unaccepted again.
+        state2 = FakeState3()
+        state2.add_release("plain", "libz", "1.0.0")
+        state2.add_release("plain", "libz", "1.1.0")
+        state2.add_deployment("d1", 5, [0, 1], {("plain", "libz"): "1.0.0"})
+        state2.add_advisory("A1", "plain", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=90)
+        state2.refresh_exposures(0)
+        state2.accept("d1", "A1", 0, 0)
+        self.assertEqual(make_plan_policy(state2, 0, 1), [])
+        # On day 0, expiring tomorrow means future loss > 0 for make_plan, yet Rule 4 allows empty
+        # when we check make_plan_policy and when accepted covers whole horizon.
+        plan_day1 = make_plan(state2, 1, 1)
+        _assert_rules_3_and_4(self, state2, 1, 1, plan_day1)
+        self.assertEqual(len(plan_day1), 1)
+
+    def test_policy_leaves_accepted_exposures_off_even_with_higher_raw_weight(self):
+        state = FakeState3()
+        state.add_release("plain", "liba", "1.0.0")
+        state.add_release("plain", "liba", "1.1.0")
+        state.add_release("plain", "libb", "1.0.0")
+        state.add_release("plain", "libb", "1.1.0")
+        state.add_deployment("d1", 5, [0], {("plain", "liba"): "1.0.0"})
+        state.add_deployment("d2", 1, [0], {("plain", "libb"): "1.0.0"})
+        state.add_advisory("AA", "plain", "liba", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=100)
+        state.add_advisory("AB", "plain", "libb", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=20)
+        state.refresh_exposures(0)
+        state.accept("d1", "AA", 0, 30)
+
+        for fn in (make_plan_policy, make_plan):
+            plan = fn(state, 0, 2)
+            _assert_rules_3_and_4(self, state, 0, 2, plan)
+            self.assertEqual([u["deployment_id"] for u in plan], ["d2"])
+
+    def test_accepted_exposure_horizon_no_double_penalty_and_future_expiry(self):
+        # 1) Long-accepted exposure E1 stays open when upgrading to close E2; must NOT penalize as new!
+        state = FakeState3()
+        for v in ("1.0.0", "1.1.0", "1.2.0"):
+            state.add_release("plain", "libz", v)
+        state.add_deployment("d1", 5, [0], {("plain", "libz"): "1.0.0"})
+        state.add_deployment("d2", 5, [0], {("plain", "libz"): "1.0.0"})
+        state.add_advisory("E1", "plain", "libz", [{"introduced": "1.0.0", "fixed": "1.2.0"}], severity=100)
+        state.add_advisory("E2", "plain", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=50)
+        state.add_advisory("E3", "plain", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=40)
+        state.refresh_exposures(0)
+        state.accept("d1", "E1", 0, 30)
+        state.accept("d2", "E1", 0, 30)
+        # d1 closing E2 (sev 50) beats d2 closing E3 (sev 40); staying in E1 (accepted) is free.
+        plan = make_plan(state, 0, 1)
+        _assert_rules_3_and_4(self, state, 0, 1, plan)
+        self.assertEqual([u["deployment_id"] for u in plan], ["d1"])
+        self.assertEqual(plan[0]["version"], "1.2.0")
+
+        # 2) Expiring accepted exposure (until=day+1) is NOT forced by Rule 4, but DOES beat
+        # a low-severity unaccepted exposure when horizon loss over k=2..6 is higher.
+        state_exp = FakeState3()
+        for v in ("1.0.0", "1.1.0"):
+            state_exp.add_release("plain", "liba", v)
+            state_exp.add_release("plain", "libb", v)
+        state_exp.add_deployment("d_soon", 5, [0], {("plain", "liba"): "1.0.0"})
+        state_exp.add_deployment("d_low", 1, [0], {("plain", "libb"): "1.0.0"})
+        state_exp.add_advisory("A_SOON", "plain", "liba", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=100)
+        state_exp.add_advisory("A_LOW", "plain", "libb", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=10)
+        state_exp.refresh_exposures(0)
+        state_exp.accept("d_soon", "A_SOON", 0, 1)
+        # Policy leaves accepted exposures off (Rule 4 doesn't count d_soon), so picks d_low.
+        self.assertEqual([u["deployment_id"] for u in make_plan_policy(state_exp, 0, 1)], ["d_low"])
+        # Planner sees A_SOON resumes on days 2..6 (loss ~5*100 vs 1*10), so prioritizes d_soon.
+        plan_exp = make_plan(state_exp, 0, 1)
+        _assert_rules_3_and_4(self, state_exp, 0, 1, plan_exp)
+        self.assertEqual([u["deployment_id"] for u in plan_exp], ["d_soon"])
+
+    def test_withdrawn_advisory_never_targeted(self):
+        state = FakeState3()
+        state.add_release("wren", "libz", "1.0.0")
+        state.add_release("wren", "libz", "1.1.0")
+        state.add_deployment("d1", 5, [0], {("wren", "libz"): "1.0.0"})
+        state.add_advisory("A1", "wren", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=95)
+        state.refresh_exposures(0)
+        state.withdraw_advisory("A1", 2)
+
+        for fn in (make_plan_policy, make_plan):
+            self.assertEqual(fn(state, 2, 5), [])
+
+        # Defense in depth: even if a withdrawn advisory lingers in exposures/advisories_by_package.
+        state2 = FakeState3()
+        state2.add_release("wren", "libz", "1.0.0")
+        state2.add_release("wren", "libz", "1.1.0")
+        state2.add_deployment("d1", 5, [0], {("wren", "libz"): "1.0.0"})
+        state2.add_advisory("A1", "wren", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=95)
+        state2.refresh_exposures(0)
+        state2.advisories["A1"]["withdrawn_day"] = 3
+        for fn in (make_plan_policy, make_plan):
+            self.assertEqual(fn(state2, 3, 5), [])
+
+    def test_amended_severity_and_ranges_change_priority(self):
+        state = FakeState3()
+        for v in ("1.0.0", "1.1.0", "1.2.0"):
+            state.add_release("plain", "liba", v)
+            state.add_release("plain", "libb", v)
+        state.add_deployment("d1", 3, [0, 3], {("plain", "liba"): "1.0.0"})
+        state.add_deployment("d2", 3, [0, 3], {("plain", "libb"): "1.0.0"})
+        state.add_advisory("A1", "plain", "liba", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=30)
+        state.add_advisory("A2", "plain", "libb", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=60)
+        state.refresh_exposures(0)
+
+        # Before amendment: d2 (sev 60) wins the single slot.
+        self.assertEqual([u["deployment_id"] for u in make_plan(state, 0, 1)], ["d2"])
+
+        # Amend A1 severity up to 95 (fix_by becomes 7, high priority) and fixed to 1.2.0.
+        state.amend_advisory(
+            "A1",
+            3,
+            ranges=[{"introduced": "1.0.0", "fixed": "1.2.0"}],
+            severity=95,
+        )
+        for fn in (make_plan_policy, make_plan):
+            plan = fn(state, 3, 1)
+            _assert_rules_3_and_4(self, state, 3, 1, plan)
+            self.assertEqual(
+                plan,
+                [{"deployment_id": "d1", "ecosystem": "plain", "package": "liba", "version": "1.2.0"}],
+            )
+
+    def test_late_exploited_since_applies_10x_multiplier(self):
+        state = FakeState3()
+        state.add_release("plain", "liba", "1.0.0")
+        state.add_release("plain", "liba", "1.1.0")
+        state.add_release("plain", "libb", "1.0.0")
+        state.add_release("plain", "libb", "1.1.0")
+        state.add_deployment("d1", 1, [0], {("plain", "liba"): "1.0.0"})
+        state.add_deployment("d2", 3, [0], {("plain", "libb"): "1.0.0"})
+        state.add_advisory("A1", "plain", "liba", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=20, exploited_day=2)
+        state.add_advisory("A2", "plain", "libb", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=50)
+        state.refresh_exposures(0)
+        # On day 7, exploited since day 2 makes d1 weight = 1*20*10 = 200 > d2 = 3*50 = 150.
+        for fn in (make_plan_policy, make_plan):
+            plan = fn(state, 7, 1)
+            _assert_rules_3_and_4(self, state, 7, 1, plan)
+            self.assertEqual([u["deployment_id"] for u in plan], ["d1"])
+
+    def test_failed_upgrade_replans_from_current_state(self):
+        state = FakeState3()
+        state.add_release("plain", "libz", "1.0.0")
+        state.add_release("plain", "libz", "1.1.0")
+        state.add_deployment("d1", 5, [0, 1], {("plain", "libz"): "1.0.0"})
+        state.add_advisory("A1", "plain", "libz", [{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=90)
+        state.refresh_exposures(0)
+
+        first = make_plan(state, 0, 1)
+        self.assertEqual(len(first), 1)
+        # Upgrade failed -> deployment still runs 1.0.0 on day 1.
+        second = make_plan(state, 1, 1)
+        _assert_rules_3_and_4(self, state, 1, 1, second)
+        self.assertEqual(second, first)
 
 
 if __name__ == "__main__":
