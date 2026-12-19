@@ -1968,5 +1968,148 @@ class ExposureStage1ApiTests(unittest.TestCase):
                         )
 
 
+@unittest.skipUnless(BASE_URL, "BASE_URL not set; skipping live HTTP API tests")
+class TestStage4Samples(unittest.TestCase):
+    """Live black-box verification of the Stage 4 sample scenarios."""
+
+    def setUp(self):
+        st, _, _ = raw_http("POST", "/_test/reset", body={
+            "teams": [
+                {"team_id": "t1", "token": T1_TOKEN},
+                {"team_id": "t2", "token": T2_TOKEN},
+            ],
+            "deployments": [
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 1, "windows": [0]},
+                {"deployment_id": "d2", "team_id": "t2", "criticality": 1, "windows": [0]},
+                {"deployment_id": "d3", "team_id": "t1", "criticality": 1, "windows": [0]},
+            ],
+            "feed_token": FEED_TOKEN,
+            "scanner_token": SCANNER_TOKEN,
+            "ops_token": OPS_TOKEN,
+        })
+        self.assertEqual(st, 204)
+        for v in ("1.0.0", "1.1.0", "1.2.0", "2.0.0"):
+            r_st, _, _ = raw_http("POST", "/releases", body={"package": "libz", "version": v, "day": 0}, token=FEED_TOKEN)
+            self.assertEqual(r_st, 201)
+        a_st, a_body, _ = raw_http("POST", "/advisories", body={
+            "advisory_id": "A1",
+            "package": "libz",
+            "ranges": [{"introduced": "1.0.0", "fixed": "1.1.0"}],
+            "severity": 50,
+            "likelihood": 100,
+            "day": 0,
+        }, token=FEED_TOKEN)
+        self.assertEqual(a_st, 201)
+        self.assertIsNone(a_body["advisory"]["amended_day"])
+        self.assertIsNone(a_body["advisory"]["withdrawn_day"])
+        # d3 runs vulnerable 1.0.0 from day 0
+        s_st, _, _ = raw_http("POST", "/deployments/d3/scans", body={
+            "day": 0, "packages": [{"package": "libz", "version": "1.0.0"}],
+        }, token=SCANNER_TOKEN)
+        self.assertEqual(s_st, 200)
+
+    def test_sample1_amendment(self):
+        s_st, _, _ = raw_http("POST", "/deployments/d1/scans", body={
+            "day": 0, "packages": [{"package": "libz", "version": "1.1.0"}],
+        }, token=SCANNER_TOKEN)
+        self.assertEqual(s_st, 200)
+        am_st, am_body, _ = raw_http("POST", "/advisories/A1/amendments", body={
+            "day": 3, "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}], "severity": 50,
+        }, token=FEED_TOKEN)
+        self.assertEqual(am_st, 200)
+        self.assertEqual(am_body["advisory"]["amended_day"], 3)
+        self.assertIsNone(am_body["advisory"]["withdrawn_day"])
+
+        l_st, l_body, _ = raw_http("GET", "/exposures", token=OPS_TOKEN)
+        self.assertEqual(l_st, 200)
+        self.assertEqual(
+            [(e["deployment_id"], e["opened_day"]) for e in l_body["exposures"]],
+            [("d1", 3), ("d3", 0)],
+        )
+
+    def test_sample2_withdrawal(self):
+        wd_st, wd_body, _ = raw_http("POST", "/advisories/A1/withdrawal", body={"day": 4}, token=FEED_TOKEN)
+        self.assertEqual(wd_st, 200)
+        self.assertEqual(wd_body["advisory"]["withdrawn_day"], 4)
+
+        l_now_st, l_now, _ = raw_http("GET", "/exposures", token=OPS_TOKEN)
+        self.assertEqual(l_now_st, 200)
+        self.assertEqual(l_now["exposures"], [])
+
+        l_3_st, l_3, _ = raw_http("GET", "/exposures?as_of=3", token=OPS_TOKEN)
+        self.assertEqual(l_3_st, 200)
+        self.assertEqual(len(l_3["exposures"]), 1)
+
+        f_st, f_body, _ = raw_http("POST", "/advisories/A1/exploited", body={"day": 4}, token=FEED_TOKEN)
+        self.assertEqual(f_st, 409)
+        self.assertEqual(f_body["error"]["code"], "withdrawn")
+
+    def test_sample3_late_scan(self):
+        r_st, _, _ = raw_http("POST", "/releases", body={"package": "libz", "version": "3.0.0", "day": 20}, token=FEED_TOKEN)
+        self.assertEqual(r_st, 201)
+
+        ls_st, _, _ = raw_http("POST", "/deployments/d1/scans", body={
+            "day": 6, "packages": [{"package": "libz", "version": "1.0.0"}],
+        }, token=SCANNER_TOKEN)
+        self.assertEqual(ls_st, 200)
+
+        l_now_st, l_now, _ = raw_http("GET", "/exposures", token=OPS_TOKEN)
+        self.assertEqual(l_now_st, 200)
+        d1_row = [e for e in l_now["exposures"] if e["deployment_id"] == "d1"][0]
+        self.assertEqual(d1_row["opened_day"], 6)
+        self.assertEqual(d1_row["fix_by"], 96)
+
+        l_6_st, l_6, _ = raw_http("GET", "/exposures?as_of=6", token=OPS_TOKEN)
+        self.assertEqual(l_6_st, 200)
+        self.assertEqual([e["deployment_id"] for e in l_6["exposures"]], ["d1", "d3"])
+
+        l_5_st, l_5, _ = raw_http("GET", "/exposures?as_of=5", token=OPS_TOKEN)
+        self.assertEqual(l_5_st, 200)
+        self.assertEqual([e["deployment_id"] for e in l_5["exposures"]], ["d3"])
+
+        # known=19 excludes late scan on day 6 accepted after day 20 release
+        l_6k19_st, l_6k19, _ = raw_http("GET", "/exposures?as_of=6&known=19", token=OPS_TOKEN)
+        self.assertEqual(l_6k19_st, 200)
+        self.assertEqual([e["deployment_id"] for e in l_6k19["exposures"]], ["d3"])
+
+        st_stale, b_stale, _ = raw_http("POST", "/deployments/d2/scans", body={
+            "day": 5, "packages": [{"package": "libz", "version": "1.0.0"}],
+        }, token=SCANNER_TOKEN)
+        self.assertEqual(st_stale, 409)
+        self.assertEqual(b_stale["error"]["code"], "stale_time")
+
+    def test_sample4_acceptance(self):
+        acc_st, acc_body, _ = raw_http("POST", "/acceptances", body={
+            "deployment_id": "d3", "advisory_id": "A1", "day": 5, "until": 20,
+        }, token=T1_TOKEN)
+        self.assertEqual(acc_st, 201)
+        self.assertEqual(acc_body, {"acceptance": {"deployment_id": "d3", "advisory_id": "A1", "from": 5, "until": 20}})
+
+        l_now_st, l_now, _ = raw_http("GET", "/exposures", token=OPS_TOKEN)
+        self.assertEqual(l_now_st, 200)
+        self.assertEqual(l_now["exposures"][0]["accepted_until"], 20)
+
+        s_now_st, s_now, _ = raw_http("GET", "/summary", token=OPS_TOKEN)
+        self.assertEqual(s_now_st, 200)
+        self.assertEqual(s_now["risk"], 0)
+
+        s_4_st, s_4, _ = raw_http("GET", "/summary?as_of=4", token=OPS_TOKEN)
+        self.assertEqual(s_4_st, 200)
+        self.assertEqual(s_4["risk"], 50)
+
+    def test_sample5_flag_with_since(self):
+        f_st, f_body, _ = raw_http("POST", "/advisories/A1/exploited", body={"day": 5, "since": 2}, token=FEED_TOKEN)
+        self.assertEqual(f_st, 200)
+        self.assertEqual(f_body["advisory"]["exploited_day"], 2)
+
+        l_2_st, l_2, _ = raw_http("GET", "/exposures?as_of=2", token=OPS_TOKEN)
+        self.assertEqual(l_2_st, 200)
+        self.assertTrue(l_2["exposures"][0]["exploited"])
+
+        l_2k4_st, l_2k4, _ = raw_http("GET", "/exposures?as_of=2&known=4", token=OPS_TOKEN)
+        self.assertEqual(l_2k4_st, 200)
+        self.assertFalse(l_2k4["exposures"][0]["exploited"])
+
+
 if __name__ == "__main__":
     unittest.main()
