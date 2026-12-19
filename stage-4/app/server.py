@@ -294,26 +294,32 @@ class ExposureApp:
     def get_dashboard_html(self) -> bytes:
         return self._dashboard_html
 
-    def handle_export_raw(self) -> bytes:
+    def export_chunks(self) -> tuple[tuple[bytes, ...], int]:
+        """Build byte-identical canonical export/4 response as zero-copy chunks."""
         with self.lock:
             cache = self._keys_canon_bytes
             if len(cache) != len(self.keys):
                 for ck, entry in self.keys.items():
                     if ck not in cache:
                         cache[ck] = _canonical_json(entry).encode("utf-8")
+            prefix = b'{"format":"' + EXPORT_FORMAT.encode("ascii") + b'","keys":['
             keys_bytes = b",".join(cache[ck] for ck in self.keys)
+            mid = b'],"state":'
             state_bytes = _canonical_json(self.state.to_dict()).encode("utf-8")
-            canon_bytes = (
-                b'{"format":"'
-                + EXPORT_FORMAT.encode("ascii")
-                + b'","keys":['
-                + keys_bytes
-                + b'],"state":'
-                + state_bytes
-                + b"}"
-            )
-            mac = hmac.new(EXPORT_HMAC_SECRET, canon_bytes, hashlib.sha256).hexdigest()
-            return canon_bytes[:-1] + b',"mac":"' + mac.encode("ascii") + b'"}'
+            hm = hmac.new(EXPORT_HMAC_SECRET, prefix, hashlib.sha256)
+            hm.update(keys_bytes)
+            hm.update(mid)
+            hm.update(state_bytes)
+            hm.update(b"}")
+            mac = hm.hexdigest().encode("ascii")
+            tail = b',"mac":"' + mac + b'"}'
+            chunks = (prefix, keys_bytes, mid, state_bytes, tail)
+            total_len = len(prefix) + len(keys_bytes) + len(mid) + len(state_bytes) + len(tail)
+            return chunks, total_len
+
+    def handle_export_raw(self) -> bytes:
+        chunks, _ = self.export_chunks()
+        return b"".join(chunks)
 
     def close(self) -> None:
         with self.lock:
@@ -742,13 +748,15 @@ class ExposureHandler(BaseHTTPRequestHandler):
             return
         if method in ("GET", "HEAD") and parsed_path == "/_test/export":
             try:
-                payload = self.server.app.handle_export_raw()
+                chunks, total_len = self.server.app.export_chunks()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Content-Length", str(total_len))
                 self.end_headers()
                 if method != "HEAD":
-                    self.wfile.write(payload)
+                    for chunk in chunks:
+                        if chunk:
+                            self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 self.close_connection = True
             return
