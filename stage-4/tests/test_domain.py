@@ -554,8 +554,8 @@ class TestDomainTransitions(unittest.TestCase):
                 self.state.apply_plan({"day": 4, "slots": 1})
 
         raw = json.loads(json.dumps(self.state.to_dict()))
-        # Stage 3 module contract: to_dict/from_dict format is version 3 (adds requires & history).
-        self.assertEqual(raw["version"], 3)
+        # Stage 4 module contract: to_dict/from_dict format is version 4.
+        self.assertEqual(raw["version"], 4)
         restored = State.from_dict(raw)
         self.assertEqual(restored.to_dict(), raw)
         self.assertTrue(restored.frozen("d1", 10))
@@ -565,11 +565,11 @@ class TestDomainTransitions(unittest.TestCase):
         empty_raw = json.loads(json.dumps(State.empty().to_dict()))
         self.assertEqual(State.from_dict(empty_raw).to_dict(), empty_raw)
 
-        # Stage 3 module contract: from_dict accepts version 3 only (version 2 goes through from_stage2_dict).
+        # Stage 4 module contract: from_dict accepts version 4 only (older go through from_stage*_dict).
         for bad in (
             None,
             {},
-            {**raw, "version": 2},
+            {**raw, "version": 3},
             {**raw, "yanked": [{"ecosystem": "heron", "package": "libh", "versions": ["9.9"]}]},
             {**raw, "freezes": [{"deployment_id": "d1", "from": 5, "until": 4}]},
             {**raw, "freezes": [{"deployment_id": "nope", "from": 5, "until": 6}]},
@@ -866,7 +866,7 @@ class TestRequirementsViaAndHistory(unittest.TestCase):
         self.state.high_day = 3
 
         raw = json.loads(json.dumps(self.state.to_dict()))
-        self.assertEqual(raw["version"], 3)
+        self.assertEqual(raw["version"], 4)
         restored = State.from_dict(raw)
         self.assertEqual(restored.to_dict(), raw)
         self.assertEqual(restored.summary({"as_of": "1"})["risk"], 270)
@@ -985,6 +985,561 @@ class TestRequirementsViaAndHistory(unittest.TestCase):
         self.assertLess(dt_sum, 100.0, f"summary(as_of) took {dt_sum:.1f} ms")
         self.assertLess(dt_list, 100.0, f"list_exposures(as_of) took {dt_list:.1f} ms")
         self.assertLess(dt_dep, 100.0, f"get_deployment(as_of) took {dt_dep:.1f} ms")
+
+
+class TestStage4Domain(unittest.TestCase):
+    def setUp(self):
+        self.state = State.from_reset(base_reset())
+
+    def assert_err(self, fn, status, code, *args):
+        with self.assertRaises(ApiError) as ctx:
+            fn(*args)
+        self.assertEqual(ctx.exception.status, status)
+        self.assertEqual(ctx.exception.code, code)
+
+    def _do(self, day, fn, *args):
+        res = fn(*args)
+        self.state.note_accepted(day)
+        return res
+
+    def test_stage4_validators(self):
+        # validate_amendment
+        State.validate_amendment({"day": 0, "severity": 50})
+        State.validate_amendment({"day": 1, "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}]})
+        State.validate_amendment({"day": 1, "ranges": [{"introduced": None, "fixed": "2.0"}], "severity": 80})
+        for bad in (
+            None,
+            {"day": 1},
+            {"day": -1, "severity": 50},
+            {"day": True, "severity": 50},
+            {"day": 1, "severity": 101},
+            {"day": 1, "severity": -1},
+            {"day": 1, "severity": True},
+            {"day": 1, "ranges": []},
+            {"day": 1, "ranges": [{"introduced": "1.0.0"}]},
+            {"day": 1, "ranges": [{"introduced": 123, "fixed": "2.0.0"}]},
+            {"day": 1, "severity": 50, "extra": 1},
+        ):
+            self.assert_err(State.validate_amendment, 422, "validation_failed", bad)
+
+        # validate_withdrawal
+        State.validate_withdrawal({"day": 0})
+        for bad in (None, {}, {"day": -1}, {"day": "1"}, {"day": False}, {"day": 1, "extra": 1}):
+            self.assert_err(State.validate_withdrawal, 422, "validation_failed", bad)
+
+        # validate_exploited with since
+        State.validate_exploited({"day": 10})
+        State.validate_exploited({"day": 10, "since": 0})
+        State.validate_exploited({"day": 10, "since": 10})
+        for bad in (
+            {"day": 10, "since": -1},
+            {"day": 10, "since": 11},
+            {"day": 10, "since": True},
+            {"day": 10, "since": "5"},
+            {"day": 10, "since": None},
+            {"day": 10, "since": 5, "extra": 1},
+        ):
+            self.assert_err(State.validate_exploited, 422, "validation_failed", bad)
+
+        # validate_acceptance
+        State.validate_acceptance({"deployment_id": "d1", "advisory_id": "A1", "day": 5, "until": 5})
+        State.validate_acceptance({"deployment_id": "d1", "advisory_id": "A1", "day": 5, "until": 20})
+        for bad in (
+            None,
+            {"deployment_id": "d1", "advisory_id": "A1", "day": 5},
+            {"deployment_id": "d1", "advisory_id": "A1", "day": 5, "until": 4},
+            {"deployment_id": "d1", "advisory_id": "A1", "day": -1, "until": 4},
+            {"deployment_id": "bad id", "advisory_id": "A1", "day": 5, "until": 10},
+            {"deployment_id": "d1", "advisory_id": "A1", "day": 5, "until": True},
+            {"deployment_id": "d1", "advisory_id": "A1", "day": 5, "until": 10, "extra": 1},
+        ):
+            self.assert_err(State.validate_acceptance, 422, "validation_failed", bad)
+
+    def test_amendments_widen_narrow_rewiden_and_severity_moves_fix_by(self):
+        self._do(0, self.state.apply_release, {"package": "libz", "version": "1.0.0", "day": 0})
+        self._do(0, self.state.apply_release, {"package": "libz", "version": "1.1.0", "day": 0})
+        self._do(0, self.state.apply_release, {"package": "libz", "version": "1.2.0", "day": 0})
+        _, adv_res = self._do(0, self.state.apply_advisory, {
+            "advisory_id": "A1", "package": "libz",
+            "ranges": [{"introduced": "1.0.0", "fixed": "1.1.0"}],
+            "severity": 50, "likelihood": 100, "day": 0,
+        })
+        self.assertIsNone(adv_res["advisory"]["amended_day"])
+        self.assertIsNone(adv_res["advisory"]["withdrawn_day"])
+
+        self._do(0, self.state.apply_scan, "d1", {"day": 0, "packages": [{"package": "libz", "version": "1.1.0"}]})
+        self._do(0, self.state.apply_scan, "d2", {"day": 0, "packages": [{"package": "libz", "version": "1.0.0"}]})
+        self.assertEqual([e["deployment_id"] for e in self.state.list_exposures("ops", {})["exposures"]], ["d2"])
+
+        # Invalid ecosystem version in amendment -> 422
+        self.assert_err(
+            self.state.apply_amendment, 422, "validation_failed",
+            "A1", {"day": 2, "ranges": [{"introduced": "1.0", "fixed": "1.2.0"}]},
+        )
+
+        # Widen on day 3: d1 becomes exposed with opened_day=3, d2 stays opened_day=0
+        st, am = self._do(3, self.state.apply_amendment, "A1", {
+            "day": 3, "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(am["advisory"]["amended_day"], 3)
+        self.assertIsNone(am["advisory"]["withdrawn_day"])
+        exps = {e["deployment_id"]: e for e in self.state.list_exposures("ops", {})["exposures"]}
+        self.assertEqual(exps["d1"]["opened_day"], 3)
+        self.assertEqual(exps["d1"]["fix_by"], 93)
+        self.assertEqual(exps["d2"]["opened_day"], 0)
+        self.assertEqual(exps["d2"]["fix_by"], 90)
+
+        # Narrow on day 5: closes d1, keeps d2
+        self._do(5, self.state.apply_amendment, "A1", {
+            "day": 5, "ranges": [{"introduced": "1.0.0", "fixed": "1.1.0"}],
+        })
+        self.assertEqual([e["deployment_id"] for e in self.state.list_exposures("ops", {})["exposures"]], ["d2"])
+
+        # Re-widen on day 8: d1 reopens with NEW opened_day=8
+        self._do(8, self.state.apply_amendment, "A1", {
+            "day": 8, "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+        })
+        exps = {e["deployment_id"]: e for e in self.state.list_exposures("ops", {})["exposures"]}
+        self.assertEqual(exps["d1"]["opened_day"], 8)
+        self.assertEqual(exps["d2"]["opened_day"], 0)
+
+        # Severity change on day 10 moves fix_by (sev 50->90 => window 90->7)
+        self._do(10, self.state.apply_amendment, "A1", {"day": 10, "severity": 90})
+        exps_now = {e["deployment_id"]: e for e in self.state.list_exposures("ops", {})["exposures"]}
+        self.assertEqual(exps_now["d1"]["fix_by"], 15)
+        self.assertFalse(exps_now["d1"]["overdue"])
+        self.assertEqual(exps_now["d2"]["fix_by"], 7)
+        self.assertTrue(exps_now["d2"]["overdue"])
+
+        # as_of=9 sees OLD severity 50 -> fix_by 90, NOT overdue!
+        exps_9 = {e["deployment_id"]: e for e in self.state.list_exposures("ops", {"as_of": "9"})["exposures"]}
+        self.assertEqual(exps_9["d2"]["fix_by"], 90)
+        self.assertFalse(exps_9["d2"]["overdue"])
+        self.assertEqual(exps_9["d1"]["opened_day"], 8)
+        self.assertEqual(exps_9["d1"]["fix_by"], 98)
+
+    def test_withdrawal_and_409_withdrawn_on_all_three_routes(self):
+        self._do(0, self.state.apply_release, {"package": "libz", "version": "1.0.0", "day": 0})
+        self._do(0, self.state.apply_advisory, {
+            "advisory_id": "A1", "package": "libz",
+            "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+            "severity": 50, "likelihood": 100, "day": 0,
+        })
+        self._do(0, self.state.apply_scan, "d1", {"day": 0, "packages": [{"package": "libz", "version": "1.0.0"}]})
+        self.assertIn("A1", self.state.advisories_by_package[("plain", "libz")])
+
+        st, wd = self._do(4, self.state.apply_withdrawal, "A1", {"day": 4})
+        self.assertEqual(st, 200)
+        self.assertEqual(wd["advisory"]["withdrawn_day"], 4)
+        self.assertNotIn("A1", self.state.advisories_by_package.get(("plain", "libz"), []))
+        self.assertEqual(self.state.list_exposures("ops", {})["exposures"], [])
+        self.assertEqual(len(self.state.list_exposures("ops", {"as_of": "3"})["exposures"]), 1)
+
+        # 409 withdrawn on all three routes (amend, withdraw, exploited)
+        self.assert_err(self.state.apply_amendment, 409, "withdrawn", "A1", {"day": 5, "severity": 80})
+        self.assert_err(self.state.apply_withdrawal, 409, "withdrawn", "A1", {"day": 5})
+        self.assert_err(self.state.apply_exploited, 409, "withdrawn", "A1", {"day": 5})
+        # 404 unknown advisory
+        self.assert_err(self.state.apply_amendment, 404, "not_found", "NOPE", {"day": 5, "severity": 80})
+        self.assert_err(self.state.apply_withdrawal, 404, "not_found", "NOPE", {"day": 5})
+
+    def test_exploited_since_before_publication_and_retroactive_risk(self):
+        self._do(0, self.state.apply_release, {"package": "libz", "version": "1.0.0", "day": 0})
+        self._do(5, self.state.apply_advisory, {
+            "advisory_id": "A1", "package": "libz",
+            "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+            "severity": 50, "likelihood": 100, "day": 5,
+        })
+        self._do(5, self.state.apply_scan, "d1", {"day": 5, "packages": [{"package": "libz", "version": "1.0.0"}]})
+
+        # since < published_day -> 409 before_publication
+        self.assert_err(self.state.apply_exploited, 409, "before_publication", "A1", {"day": 20, "since": 4})
+
+        # Flag on day 20 with since 10
+        st, body = self._do(20, self.state.apply_exploited, "A1", {"day": 20, "since": 10})
+        self.assertEqual(st, 200)
+        self.assertEqual(body["advisory"]["exploited_day"], 10)
+
+        # Retroactive x10 when reading as_of=12 (known now = 20)
+        self.assertEqual(self.state.summary({"as_of": "9"})["risk"], 3 * 50)
+        self.assertEqual(self.state.summary({"as_of": "10"})["risk"], 3 * 50 * 10)
+        self.assertEqual(self.state.summary({"as_of": "12"})["risk"], 3 * 50 * 10)
+        # Reading as_of=12 with known=19 (before day-20 flag) -> NOT exploited yet!
+        self.assertEqual(self.state.summary({"as_of": "12", "known": "19"})["risk"], 3 * 50)
+        e_k19 = self.state.list_exposures("ops", {"as_of": "12", "known": "19"})["exposures"][0]
+        self.assertFalse(e_k19["exploited"])
+        e_k20 = self.state.list_exposures("ops", {"as_of": "12", "known": "20"})["exposures"][0]
+        self.assertTrue(e_k20["exploited"])
+
+    def test_late_scans_bounds_same_day_ordering_and_known_cut(self):
+        self._do(0, self.state.apply_release, {"package": "libz", "version": "1.0.0", "day": 0})
+        self._do(0, self.state.apply_release, {"package": "libz", "version": "2.0.0", "day": 0})
+        self._do(0, self.state.apply_advisory, {
+            "advisory_id": "A1", "package": "libz",
+            "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+            "severity": 50, "likelihood": 100, "day": 0,
+        })
+        self._do(1, self.state.apply_scan, "d2", {"day": 1, "packages": [{"package": "libz", "version": "1.0.0"}]})
+        self._do(10, self.state.apply_scan, "d2", {"day": 10, "packages": [{"package": "libz", "version": "1.0.0"}]})
+        self._do(20, self.state.apply_release, {"package": "libz", "version": "3.0.0", "day": 20})
+
+        # Late scan of d1 at day 6 (14 days back from 20)
+        self._do(6, self.state.apply_scan, "d1", {"day": 6, "packages": [{"package": "libz", "version": "1.0.0"}]})
+        self.assertEqual(self.state.deployments["d1"]["last_scan_day"], 6)
+        exps_now = {e["deployment_id"]: e for e in self.state.list_exposures("ops", {})["exposures"]}
+        self.assertEqual(exps_now["d1"]["opened_day"], 6)
+        self.assertEqual(exps_now["d1"]["fix_by"], 96)
+        self.assertEqual([e["deployment_id"] for e in self.state.list_exposures("ops", {"as_of": "5"})["exposures"]], ["d2"])
+        self.assertEqual([e["deployment_id"] for e in self.state.list_exposures("ops", {"as_of": "6"})["exposures"]], ["d1", "d2"])
+        # known=19 excludes late scan on day 6 accepted after day 20 release
+        self.assertEqual([e["deployment_id"] for e in self.state.list_exposures("ops", {"as_of": "6", "known": "19"})["exposures"]], ["d2"])
+
+        # Late scan of d2 at day 6 with FIXED 2.0.0 closes gap between day 1 and day 10 -> reopens d2 at day 10!
+        self._do(6, self.state.apply_scan, "d2", {"day": 6, "packages": [{"package": "libz", "version": "2.0.0"}]})
+        self.assertEqual(self.state.deployments["d2"]["last_scan_day"], 10)
+        exps_now = {e["deployment_id"]: e for e in self.state.list_exposures("ops", {})["exposures"]}
+        self.assertEqual(exps_now["d2"]["opened_day"], 10)
+        self.assertEqual([e["deployment_id"] for e in self.state.list_exposures("ops", {"as_of": "6"})["exposures"]], ["d1"])
+        self.assertEqual([e["deployment_id"] for e in self.state.list_exposures("ops", {"as_of": "5"})["exposures"]], ["d2"])
+        # Same-day late scan of d2 at day 6 with VULNERABLE 1.0.0:
+        # Moment (6, s_fix) closed the interval from day 1, then (6, s_vuln) reopens it at day 6!
+        # At the end of day 6, the later-accepted scan wins (d2 IS exposed on day 6).
+        self._do(6, self.state.apply_scan, "d2", {"day": 6, "packages": [{"package": "libz", "version": "1.0.0"}]})
+        exps_now = {e["deployment_id"]: e for e in self.state.list_exposures("ops", {})["exposures"]}
+        self.assertEqual(exps_now["d2"]["opened_day"], 6)
+        self.assertEqual([e["deployment_id"] for e in self.state.list_exposures("ops", {"as_of": "6"})["exposures"]], ["d1", "d2"])
+        # known=19 still sees d2 opened_day=1 (both day-6 late scans excluded)
+        e_d2_k19 = [e for e in self.state.list_exposures("ops", {"as_of": "10", "known": "19"})["exposures"] if e["deployment_id"] == "d2"][0]
+        self.assertEqual(e_d2_k19["opened_day"], 1)
+
+    def test_acceptances_and_known_422_rules(self):
+        self._do(0, self.state.apply_release, {"package": "libz", "version": "1.0.0", "day": 0})
+        self._do(0, self.state.apply_advisory, {
+            "advisory_id": "A1", "package": "libz",
+            "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+            "severity": 90, "likelihood": 100, "day": 0,
+        })
+        self._do(0, self.state.apply_scan, "d1", {"day": 0, "packages": [{"package": "libz", "version": "1.0.0"}]})
+
+        # 404 wrong team / unknown dep
+        self.assert_err(self.state.apply_acceptance, 404, "not_found", "team:t2", {
+            "deployment_id": "d1", "advisory_id": "A1", "day": 1, "until": 20,
+        })
+        self.assert_err(self.state.apply_acceptance, 404, "not_found", "ops", {
+            "deployment_id": "missing", "advisory_id": "A1", "day": 1, "until": 20,
+        })
+        # 409 not_exposed (unknown adv / unexposed dep)
+        self.assert_err(self.state.apply_acceptance, 409, "not_exposed", "ops", {
+            "deployment_id": "d1", "advisory_id": "UNKNOWN", "day": 1, "until": 20,
+        })
+        self.assert_err(self.state.apply_acceptance, 409, "not_exposed", "team:t2", {
+            "deployment_id": "d2", "advisory_id": "A1", "day": 1, "until": 20,
+        })
+
+        # Accept d1/A1 from 5 until 20
+        st, body = self._do(5, self.state.apply_acceptance, "team:t1", {
+            "deployment_id": "d1", "advisory_id": "A1", "day": 5, "until": 20,
+        })
+        self.assertEqual(st, 201)
+        self.assertEqual(body, {"acceptance": {"deployment_id": "d1", "advisory_id": "A1", "from": 5, "until": 20}})
+        # Overlapping acceptance with lower until (15) keeps max until=20
+        self._do(5, self.state.apply_acceptance, "ops", {
+            "deployment_id": "d1", "advisory_id": "A1", "day": 5, "until": 15,
+        })
+        self.assertEqual(self.state.accepted_on("d1", "A1", 5), 20)
+        self.assertEqual(self.state.accepted_on("d1", "A1", 4), None)
+
+        # Advance to day 20 (boundary day: still accepted, NOT overdue, risk 0)
+        self._do(20, self.state.apply_release, {"package": "libz", "version": "2.0.0", "day": 20})
+        e20 = self.state.list_exposures("ops", {})["exposures"][0]
+        self.assertEqual(e20["accepted_until"], 20)
+        self.assertFalse(e20["overdue"])
+        self.assertEqual(self.state.summary()["risk"], 0)
+        self.assertEqual(self.state.summary({"as_of": "4"})["risk"], 3 * 90)
+        self.assertIsNone(self.state.list_exposures("ops", {"as_of": "4"})["exposures"][0]["accepted_until"])
+
+        # Advance to day 21 (past until=20 -> overdue & risky again!)
+        self._do(21, self.state.apply_release, {"package": "libz", "version": "3.0.0", "day": 21})
+        e21 = self.state.list_exposures("ops", {})["exposures"][0]
+        self.assertIsNone(e21["accepted_until"])
+        self.assertTrue(e21["overdue"])
+        self.assertEqual(self.state.summary()["risk"], 3 * 90 * 5)
+
+        # known 422 rules (checked after as_of)
+        self.state.known_floor = 2
+        for bad_q in (
+            {"known": "5"},
+            {"as_of": "5", "known": "abc"},
+            {"as_of": "5", "known": "-1"},
+            {"as_of": "5", "known": "4"},
+            {"as_of": "1", "known": "1"},  # < known_floor (2)
+            {"as_of": "5", "known": "22"},  # > high_day (21)
+        ):
+            self.assert_err(self.state.list_exposures, 422, "validation_failed", "ops", bad_q)
+            self.assert_err(self.state.summary, 422, "validation_failed", bad_q)
+
+    def test_from_stage3_dict_migration_and_floors(self):
+        # Build a valid stage-3 dict manually
+        s3 = {
+            "version": 3,
+            "high_day": 10,
+            "history_floor": 2,
+            "feed_token": "tok-feed",
+            "scanner_token": "tok-scanner",
+            "ops_token": "tok-ops",
+            "teams": [{"team_id": "t1", "token": "tok-t1"}],
+            "used_tokens": ["tok-feed", "tok-ops", "tok-scanner", "tok-t1"],
+            "deployments": [
+                {
+                    "deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0],
+                    "packages": [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}],
+                    "last_scan_day": 5,
+                }
+            ],
+            "releases": [{"ecosystem": "plain", "package": "libz", "versions": ["1.0.0", "2.0.0"]}],
+            "requires": [],
+            "yanked": [],
+            "freezes": [],
+            "advisories": [
+                {
+                    "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
+                    "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+                    "severity": 50, "likelihood": 100, "published_day": 3, "exploited_day": None,
+                }
+            ],
+            "exposures": [
+                {
+                    "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain",
+                    "package": "libz", "version": "1.0.0", "via": ["libz"], "opened_day": 5, "fix_by": 95,
+                }
+            ],
+            "plans": [],
+            "exp_history": [
+                {"deployment_id": "d1", "advisory_id": "A1", "entries": [[5, ["1.0.0", ["libz"], 5, 95]]]}
+            ],
+            "dep_history": [
+                {"deployment_id": "d1", "entries": [
+                    [0, [3, [0], [], None]],
+                    [5, [3, [0], [["plain", "libz", "1.0.0"]], 5]],
+                ]}
+            ],
+        }
+        m = State.from_stage3_dict(s3)
+        self.assertEqual(m.high_day, 10)
+        self.assertEqual(m.history_floor, 2)
+        self.assertEqual(m.scan_floor, 10)
+        self.assertEqual(m.known_floor, 10)
+        self.assertIsNone(m.advisories["A1"]["amended_day"])
+        self.assertIsNone(m.advisories["A1"]["withdrawn_day"])
+
+        # Pre-import as_of works; known < known_floor -> 422
+        self.assertEqual(len(m.list_exposures("ops", {"as_of": "5"})["exposures"]), 1)
+        self.assertEqual(len(m.list_exposures("ops", {"as_of": "4"})["exposures"]), 0)
+        self.assert_err(m.list_exposures, 422, "validation_failed", "ops", {"as_of": "5", "known": "9"})
+        self.assertEqual(len(m.list_exposures("ops", {"as_of": "5", "known": "10"})["exposures"]), 1)
+
+        # Post-import same-day scan keeps opened_day=5 if still exposed
+        m.apply_scan("d1", {"day": 10, "packages": [{"package": "libz", "version": "1.0.0"}]})
+        m.note_accepted(10)
+        self.assertEqual(m.list_exposures("ops", {})["exposures"][0]["opened_day"], 5)
+
+        # Post-import flag with since < high_day applies retroactively
+        m.apply_exploited("A1", {"day": 12, "since": 6})
+        m.note_accepted(12)
+        self.assertTrue(m.list_exposures("ops", {"as_of": "6"})["exposures"][0]["exploited"])
+        self.assertFalse(m.list_exposures("ops", {"as_of": "6", "known": "10"})["exposures"][0]["exploited"])
+
+        # /4 round-trip identical
+        raw = json.loads(json.dumps(m.to_dict()))
+        self.assertEqual(State.from_dict(raw).to_dict(), raw)
+
+    def test_rows_at_property_matches_incremental_and_brute_force_and_roundtrip(self):
+        for seed in range(1, 16):
+            rng = random.Random(seed)
+            deps_spec = [
+                {"deployment_id": f"d{i}", "team_id": f"t{i % 2}", "criticality": rng.randint(1, 5), "windows": [0, 3]}
+                for i in range(4)
+            ]
+            s = State.from_reset({
+                "teams": [{"team_id": "t0", "token": "tok-0"}, {"team_id": "t1", "token": "tok-1"}],
+                "deployments": deps_spec,
+                "feed_token": "tok-f", "scanner_token": "tok-s", "ops_token": "tok-o",
+            })
+            pkgs = ["a", "b", "c", "d"]
+            vers = ["1.0.0", "1.1.0", "1.2.0", "2.0.0"]
+            for p in pkgs:
+                for v in vers:
+                    s.apply_release({"package": p, "version": v, "day": 0})
+                    s.note_accepted(0)
+            s.apply_release({"package": "app", "version": "1.0.0", "day": 0, "requires": [
+                {"package": "a", "range": {"introduced": None, "fixed": None}},
+            ]})
+            s.note_accepted(0)
+
+            # Log every accepted operation for an independent brute-force replay
+            ops_log: list[tuple[int, int, str, dict]] = []
+            op_seq = s.seq
+
+            def rec(day, kind, payload, fn, *args):
+                nonlocal op_seq
+                fn(*args)
+                s.note_accepted(day)
+                op_seq = s.seq
+                ops_log.append((day, op_seq, kind, payload))
+
+            adv_ids = []
+            for d in range(1, 25):
+                # Maybe publish an advisory
+                if rng.random() < 0.25 and len(adv_ids) < 6:
+                    aid = f"A{len(adv_ids)}"
+                    p = rng.choice(pkgs)
+                    fx = rng.choice(["1.1.0", "1.2.0", "2.0.0"])
+                    sev = rng.choice([25, 50, 80, 95])
+                    body = {"advisory_id": aid, "package": p, "ranges": [{"introduced": "1.0.0", "fixed": fx}], "severity": sev, "likelihood": 100, "day": d}
+                    rec(d, "adv", body, s.apply_advisory, body)
+                    adv_ids.append(aid)
+
+                # Maybe amend or withdraw
+                if adv_ids and rng.random() < 0.25:
+                    aid = rng.choice(adv_ids)
+                    adv = s.advisories[aid]
+                    if adv["withdrawn_day"] is None:
+                        if rng.random() < 0.15:
+                            rec(d, "withdraw", {"advisory_id": aid, "day": d}, s.apply_withdrawal, aid, {"day": d})
+                        else:
+                            body = {"day": d}
+                            if rng.random() < 0.7:
+                                body["ranges"] = [{"introduced": "1.0.0", "fixed": rng.choice(["1.1.0", "1.2.0", "2.0.0"])}]
+                            if rng.random() < 0.7 or "ranges" not in body:
+                                body["severity"] = rng.choice([20, 50, 75, 95])
+                            rec(d, "amend", {"advisory_id": aid, **body}, s.apply_amendment, aid, body)
+
+                # Maybe exploit with since
+                if adv_ids and rng.random() < 0.2:
+                    aid = rng.choice(adv_ids)
+                    adv = s.advisories[aid]
+                    if adv["withdrawn_day"] is None and adv["exploited_day"] is None:
+                        since = rng.randint(adv["published_day"], d)
+                        rec(d, "exp", {"advisory_id": aid, "day": d, "since": since}, s.apply_exploited, aid, {"day": d, "since": since})
+
+                # Normal scans (possibly multiple same-day!)
+                for _ in range(rng.randint(1, 3)):
+                    did = f"d{rng.randrange(4)}"
+                    chosen = {p: rng.choice(vers) for p in rng.sample(pkgs, rng.randint(1, 3))}
+                    if rng.random() < 0.5:
+                        chosen["app"] = "1.0.0"
+                    plist = [{"package": p, "version": v} for p, v in chosen.items()]
+                    rec(d, "scan", {"did": did, "day": d, "pkgs": dict(chosen)}, s.apply_scan, did, {"day": d, "packages": plist})
+
+                # Late scan (up to 14 days back)
+                if d >= 3 and rng.random() < 0.4:
+                    did = f"d{rng.randrange(4)}"
+                    ld = max(0, d - rng.randint(1, min(14, d)))
+                    chosen = {p: rng.choice(vers) for p in rng.sample(pkgs, rng.randint(0, 3))}
+                    plist = [{"package": p, "version": v} for p, v in chosen.items()]
+                    rec(ld, "scan", {"did": did, "day": ld, "pkgs": dict(chosen)}, s.apply_scan, did, {"day": ld, "packages": plist})
+
+                # Change criticality
+                if rng.random() < 0.2:
+                    did = f"d{rng.randrange(4)}"
+                    c = rng.randint(1, 5)
+                    rec(d, "change", {"did": did, "day": d, "criticality": c}, s.apply_change, did, {"day": d, "criticality": c})
+
+                # Acceptance
+                if s.exposures and rng.random() < 0.3:
+                    did, aid = rng.choice(sorted(s.exposures.keys()))
+                    until = d + rng.randint(0, 8)
+                    rec(d, "acc", {"did": did, "aid": aid, "from": d, "until": until}, s.apply_acceptance, "ops", {
+                        "deployment_id": did, "advisory_id": aid, "day": d, "until": until,
+                    })
+
+            # 1. rows_at(high_day, None) == incremental current rows
+            cur_rows = s.list_exposures("ops", {"limit": "500"})["exposures"]
+            tl_rows = s.rows_at(s.high_day, None)
+            self.assertEqual(tl_rows, cur_rows, f"seed={seed} mismatch current vs rows_at")
+
+            # 2. Check /4 export/import round trip
+            raw = json.loads(json.dumps(s.to_dict()))
+            restored = State.from_dict(raw)
+            self.assertEqual(restored.to_dict(), raw, f"seed={seed} round-trip mismatch")
+
+            # 3. Check rows_at(as_of, cut_seq) on sampled (as_of, known) pairs against brute-force replay
+            from app import versions as _v
+            def _win(sev):
+                return 7 if sev >= 90 else (30 if sev >= 70 else (90 if sev >= 40 else 180))
+
+            for known in (5, 10, 15, 20, s.high_day):
+                cut = s._cut_for_known(known)
+                for as_of in sorted({0, known // 2, max(0, known - 4), known}):
+                    # Brute-force from ops_log: keep only seq < cut and day <= as_of
+                    ev_pkgs = {f"d{i}": {} for i in range(4)}
+                    ev_advs = {}
+                    ev_exp = {}  # (did, aid) -> (ver, opened_day)
+                    ev_acc = {}  # (did, aid) -> [(frm, until)]
+                    filtered = [
+                        (dy, sq, kd, pl) for dy, sq, kd, pl in ops_log
+                        if (cut is None or sq < cut)
+                    ]
+                    filtered_le = [x for x in filtered if x[0] <= as_of]
+                    filtered_le.sort(key=lambda x: (x[0], x[1]))
+                    # Exploited flags accepted before cut (even if flag day > as_of!)
+                    exp_flags = {
+                        pl["advisory_id"]: pl["since"]
+                        for _dy, _sq, kd, pl in filtered if kd == "exp"
+                    }
+                    for dy, _sq, kd, pl in filtered_le:
+                        if kd == "adv":
+                            ev_advs[pl["advisory_id"]] = {"pkg": pl["package"], "ranges": pl["ranges"], "sev": pl["severity"], "wd": False}
+                        elif kd == "amend":
+                            a = ev_advs[pl["advisory_id"]]
+                            if "ranges" in pl:
+                                a["ranges"] = pl["ranges"]
+                            if "severity" in pl:
+                                a["sev"] = pl["severity"]
+                        elif kd == "withdraw":
+                            ev_advs[pl["advisory_id"]]["wd"] = True
+                        elif kd == "scan":
+                            ev_pkgs[pl["did"]] = {("plain", p): v for p, v in pl["pkgs"].items()}
+                        elif kd == "acc":
+                            ev_acc.setdefault((pl["did"], pl["aid"]), []).append((pl["from"], pl["until"]))
+                        # Recompute open/close transitions after every event
+                        if kd in ("adv", "amend", "withdraw", "scan"):
+                            for did_k in ev_pkgs:
+                                for aid_k, a in ev_advs.items():
+                                    ver = ev_pkgs[did_k].get(("plain", a["pkg"]))
+                                    now_e = (not a["wd"]) and (ver is not None) and _v.in_ranges("plain", ver, a["ranges"])
+                                    k = (did_k, aid_k)
+                                    if now_e:
+                                        if k not in ev_exp:
+                                            ev_exp[k] = (ver, dy)
+                                        else:
+                                            ev_exp[k] = (ver, ev_exp[k][1])
+                                    else:
+                                        ev_exp.pop(k, None)
+
+                    expected = []
+                    for (did_k, aid_k) in sorted(ev_exp):
+                        ver, op = ev_exp[(did_k, aid_k)]
+                        a = ev_advs[aid_k]
+                        fb = op + _win(a["sev"])
+                        ex = aid_k in exp_flags and exp_flags[aid_k] <= as_of
+                        accs = [u for f, u in ev_acc.get((did_k, aid_k), ()) if f <= as_of <= u]
+                        au = max(accs) if accs else None
+                        expected.append((did_k, aid_k, ver, op, fb, ex, (as_of > fb) and (au is None), au))
+
+                    got_rows = s.rows_at(as_of, cut)
+                    got = [
+                        (r["deployment_id"], r["advisory_id"], r["version"], r["opened_day"], r["fix_by"], r["exploited"], r["overdue"], r["accepted_until"])
+                        for r in got_rows
+                    ]
+                    self.assertEqual(got, expected, f"seed={seed} as_of={as_of} known={known} cut={cut}")
+                    # Also verify list_exposures and restored state agree
+                    got_api = [
+                        (r["deployment_id"], r["advisory_id"], r["version"], r["opened_day"], r["fix_by"], r["exploited"], r["overdue"], r["accepted_until"])
+                        for r in restored.list_exposures("ops", {"as_of": str(as_of), "known": str(known), "limit": "500"})["exposures"]
+                    ]
+                    self.assertEqual(got_api, expected, f"seed={seed} API as_of={as_of} known={known}")
 
 
 if __name__ == "__main__":

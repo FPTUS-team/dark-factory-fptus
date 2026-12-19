@@ -1,4 +1,4 @@
-"""Domain state, validation, state transitions, history, and serialization for Exposure Stage 3."""
+"""Domain state, validation, state transitions, timelines, history, and serialization for Exposure Stage 4."""
 
 import bisect
 from collections import deque
@@ -23,10 +23,20 @@ from app.validate import (
 PkgKey = tuple[str, str]
 ReqList = list[tuple[PkgKey, dict]]
 # Immutable history snapshots for compact memory and fast bisect reads:
-#   exposure snapshot: (version, via_tuple, opened_day, fix_by)
+#   exposure snapshot: (version, via_tuple, opened_day, fix_by_at_record_time)
+#     Note: fix_by is ALWAYS recomputed at read time from severity on the day read.
 #   deployment snapshot: (criticality, windows_tuple, ((eco, pkg, ver), ...), last_scan_day)
 ExpSnap = tuple[str, tuple[str, ...], int, int]
 DepSnap = tuple[int, tuple[int, ...], tuple[tuple[str, str, str], ...], int | None]
+# Advisory event: (day, seq, kind, ranges_or_none, severity_or_none)
+#   kind in ("pub", "amend", "withdraw")
+AdvEvent = tuple[int, int, str, list[dict] | None, int | None]
+# Scan entry: (day, seq, packages_dict)
+ScanEntry = tuple[int, int, dict[PkgKey, str]]
+# Deployment change entry: (day, seq, criticality_or_none, windows_or_none)
+ChangeEntry = tuple[int, int, int | None, tuple[int, ...] | None]
+# Acceptance entry: (from_day, until_day, seq)
+AccEntry = tuple[int, int, int]
 
 
 def _fix_window(severity: int) -> int:
@@ -43,16 +53,22 @@ def _eco_of(obj: dict) -> str:
     return obj["ecosystem"] if "ecosystem" in obj else "plain"
 
 
+def _copy_ranges(ranges: list[dict]) -> list[dict]:
+    return [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in ranges]
+
+
 def _copy_advisory(adv: dict) -> dict:
     return {
         "advisory_id": adv["advisory_id"],
         "ecosystem": adv["ecosystem"],
         "package": adv["package"],
-        "ranges": [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in adv["ranges"]],
+        "ranges": _copy_ranges(adv["ranges"]),
         "severity": adv["severity"],
         "likelihood": adv["likelihood"],
         "published_day": adv["published_day"],
         "exploited_day": adv["exploited_day"],
+        "amended_day": adv["amended_day"],
+        "withdrawn_day": adv["withdrawn_day"],
     }
 
 
@@ -80,12 +96,16 @@ def _format_deployment(dep: dict) -> dict:
     }
 
 
-def _make_dep_snap(dep: dict) -> DepSnap:
+def _make_dep_snap_raw(crit: int, windows: list[int] | tuple[int, ...], pkgs: dict[PkgKey, str], last_scan: int | None) -> DepSnap:
     pkgs_tuple = tuple(
-        (pk[0], pk[1], dep["packages"][pk])
-        for pk in sorted(dep["packages"])
+        (pk[0], pk[1], pkgs[pk])
+        for pk in sorted(pkgs)
     )
-    return (dep["criticality"], tuple(dep["windows"]), pkgs_tuple, dep["last_scan_day"])
+    return (crit, tuple(windows), pkgs_tuple, last_scan)
+
+
+def _make_dep_snap(dep: dict) -> DepSnap:
+    return _make_dep_snap_raw(dep["criticality"], dep["windows"], dep["packages"], dep["last_scan_day"])
 
 
 def _format_dep_snap(deployment_id: str, team_id: str, snap: DepSnap) -> dict:
@@ -111,6 +131,20 @@ def _validate_ranges(ranges, eco: str = "plain") -> list[dict]:
     if type(ranges) is not list or not (1 <= len(ranges) <= 10):
         raise fail("ranges must be a list of 1 to 10 items")
     return [require_range(item, eco, name="range") for item in ranges]
+
+
+def _validate_ranges_shape(ranges) -> None:
+    """Validate ranges structure without needing the advisory's ecosystem."""
+    if type(ranges) is not list or not (1 <= len(ranges) <= 10):
+        raise fail("ranges must be a list of 1 to 10 items")
+    for item in ranges:
+        require_dict_keys(item, {"introduced", "fixed"}, name="range")
+        intro = item["introduced"]
+        fixed = item["fixed"]
+        if intro is not None and type(intro) is not str:
+            raise fail("introduced must be a string or null")
+        if fixed is not None and type(fixed) is not str:
+            raise fail("fixed must be a string or null")
 
 
 def _validate_requires(raw_reqs, eco: str, own_pkg: str) -> ReqList:
@@ -154,9 +188,16 @@ def _record_hist(hist: dict, key, day: int, val) -> None:
     days, vals = entry
     if days[-1] == day:
         vals[-1] = val
-    else:
+    elif day > days[-1]:
         days.append(day)
         vals.append(val)
+    else:
+        idx = bisect.bisect_left(days, day)
+        if idx < len(days) and days[idx] == day:
+            vals[idx] = val
+        else:
+            days.insert(idx, day)
+            vals.insert(idx, val)
 
 
 def _lookup_hist(hist: dict, key, day: int):
@@ -170,12 +211,200 @@ def _lookup_hist(hist: dict, key, day: int):
     return vals[idx]
 
 
+def _truncate_hist_before(hist: dict, key, day: int) -> None:
+    entry = hist.get(key)
+    if entry is None:
+        return
+    days, vals = entry
+    idx = bisect.bisect_left(days, day)
+    if idx == 0:
+        del hist[key]
+    elif idx < len(days):
+        del days[idx:]
+        del vals[idx:]
+
+
+def _adv_state_at(events: list[AdvEvent], day: int, cut_seq: int | None) -> tuple[bool, list[dict] | None, int | None]:
+    """Return (active, ranges, severity) for advisory at end of day under cut_seq."""
+    active = False
+    ranges: list[dict] | None = None
+    severity: int | None = None
+    for eday, eseq, kind, eranges, esev in events:
+        if eday > day:
+            break
+        if cut_seq is not None and eseq >= cut_seq:
+            continue
+        if kind == "pub":
+            active = True
+            ranges = eranges
+            severity = esev
+        elif kind == "amend":
+            if eranges is not None:
+                ranges = eranges
+            if esev is not None:
+                severity = esev
+        elif kind == "withdraw":
+            active = False
+            ranges = None
+    return active, ranges, severity
+
+
+def _pkgs_from_dep_snap(snap: DepSnap | None) -> dict[PkgKey, str]:
+    if snap is None:
+        return {}
+    return {(eco, pkg): ver for eco, pkg, ver in snap[2]}
+
+
+def _adv_events_to_json(events: list[AdvEvent]) -> list[list]:
+    out = []
+    for eday, eseq, kind, eranges, esev in events:
+        out.append([
+            eday,
+            eseq,
+            kind,
+            _copy_ranges(eranges) if eranges is not None else None,
+            esev,
+        ])
+    return out
+
+
+def _validate_exp_hist_raw(exp_hist_raw: list, state: "State", high_day: int, name: str = "exp_history") -> dict[tuple[str, str], tuple[list[int], list[ExpSnap | None]]]:
+    result: dict[tuple[str, str], tuple[list[int], list[ExpSnap | None]]] = {}
+    for item in exp_hist_raw:
+        require_dict_keys(item, {"deployment_id", "advisory_id", "entries"}, name=f"{name} entry")
+        did = require_id(item["deployment_id"], "deployment_id")
+        aid = require_id(item["advisory_id"], "advisory_id")
+        if did not in state.deployments or aid not in state.advisories:
+            raise fail(f"{name} references unknown deployment or advisory")
+        key = (did, aid)
+        if key in result:
+            raise fail(f"duplicate {name} key")
+        entries = item["entries"]
+        if type(entries) is not list or len(entries) == 0:
+            raise fail(f"{name} entries must be a non-empty list")
+        eco = state.advisories[aid]["ecosystem"]
+        days: list[int] = []
+        vals: list[ExpSnap | None] = []
+        prev_day = -1
+        for pair in entries:
+            if type(pair) is not list or len(pair) != 2:
+                raise fail(f"invalid {name} entry")
+            eday = require_int(pair[0], f"{name} day", 0, high_day)
+            if eday <= prev_day:
+                raise fail(f"{name} days must be strictly increasing")
+            prev_day = eday
+            raw_val = pair[1]
+            if raw_val is None:
+                vals.append(None)
+            else:
+                if type(raw_val) is not list or len(raw_val) != 4:
+                    raise fail(f"invalid {name} value")
+                ver = require_version(raw_val[0], eco, f"{name} version")
+                if type(raw_val[1]) is not list:
+                    raise fail(f"{name} via must be a list")
+                via_t = tuple(require_package(v, f"{name} via") for v in raw_val[1])
+                opened = require_int(raw_val[2], f"{name} opened_day", 0, eday)
+                fix_by = require_int(raw_val[3], f"{name} fix_by", 0)
+                vals.append((ver, via_t, opened, fix_by))
+            days.append(eday)
+        result[key] = (days, vals)
+    return result
+
+
+def _validate_dep_hist_raw(dep_hist_raw: list, state: "State", high_day: int, name: str = "dep_history") -> dict[str, tuple[list[int], list[DepSnap]]]:
+    result: dict[str, tuple[list[int], list[DepSnap]]] = {}
+    for item in dep_hist_raw:
+        require_dict_keys(item, {"deployment_id", "entries"}, name=f"{name} entry")
+        did = require_id(item["deployment_id"], "deployment_id")
+        if did not in state.deployments:
+            raise fail(f"{name} references unknown deployment")
+        if did in result:
+            raise fail(f"duplicate {name} deployment_id")
+        entries = item["entries"]
+        if type(entries) is not list or len(entries) == 0:
+            raise fail(f"{name} entries must be a non-empty list")
+        days: list[int] = []
+        dep_vals: list[DepSnap] = []
+        prev_day = -1
+        for pair in entries:
+            if type(pair) is not list or len(pair) != 2:
+                raise fail(f"invalid {name} entry")
+            dday = require_int(pair[0], f"{name} day", 0, high_day)
+            if dday <= prev_day:
+                raise fail(f"{name} days must be strictly increasing")
+            prev_day = dday
+            raw_val = pair[1]
+            if type(raw_val) is not list or len(raw_val) != 4:
+                raise fail(f"invalid {name} value")
+            crit = require_int(raw_val[0], f"{name} criticality", 1, 5)
+            wins = tuple(require_windows(raw_val[1], f"{name} windows"))
+            pkgs_raw = raw_val[2]
+            if type(pkgs_raw) is not list:
+                raise fail(f"{name} packages must be a list")
+            pkgs_list: list[tuple[str, str, str]] = []
+            for pe in pkgs_raw:
+                if type(pe) is not list or len(pe) != 3:
+                    raise fail(f"invalid {name} package entry")
+                peco = require_ecosystem(pe[0], f"{name} ecosystem")
+                ppkg = require_package(pe[1], f"{name} package")
+                pver = require_version(pe[2], peco, f"{name} version")
+                pkgs_list.append((peco, ppkg, pver))
+            last_scan = raw_val[3]
+            if last_scan is not None:
+                require_int(last_scan, f"{name} last_scan_day", 0, dday)
+            days.append(dday)
+            dep_vals.append((crit, wins, tuple(pkgs_list), last_scan))
+        result[did] = (days, dep_vals)
+    return result
+
+
+def _dump_exp_hist(hist: dict[tuple[str, str], tuple[list[int], list[ExpSnap | None]]]) -> list[dict]:
+    out = []
+    for k in sorted(hist):
+        days, vals = hist[k]
+        entries = []
+        for d, v in zip(days, vals):
+            if v is None:
+                entries.append([d, None])
+            else:
+                ver, via_t, opened, fix_by = v
+                entries.append([d, [ver, list(via_t), opened, fix_by]])
+        out.append({"deployment_id": k[0], "advisory_id": k[1], "entries": entries})
+    return out
+
+
+def _dump_dep_hist(hist: dict[str, tuple[list[int], list[DepSnap]]]) -> list[dict]:
+    out = []
+    for did in sorted(hist):
+        days, vals = hist[did]
+        entries = []
+        for d, v in zip(days, vals):
+            crit, wins, pkgs_t, last_scan = v
+            entries.append([d, [crit, list(wins), [list(p) for p in pkgs_t], last_scan]])
+        out.append({"deployment_id": did, "entries": entries})
+    return out
+
+
 class State:
-    """In-memory state for the Exposure Stage 3 service."""
+    """In-memory state for the Exposure Stage 4 service."""
 
     def __init__(self) -> None:
         self.high_day: int = 0
         self.history_floor: int = 0
+        self.scan_floor: int = 0
+        self.known_floor: int = 0
+        self.seq: int = 0
+        self._pending_seq: int | None = None
+        # Strictly increasing day values where high_day rose, paired with the
+        # seq of the FIRST accepted request with that day.
+        self._day_cut_days: list[int] = []
+        self._day_cut_seqs: list[int] = []
+
+        # Baseline day when imported from a stage-1/2/3 export, else None.
+        self._base_day: int | None = None
+        self._base_exp_history: dict[tuple[str, str], tuple[list[int], list[ExpSnap | None]]] = {}
+        self._base_dep_history: dict[str, tuple[list[int], list[DepSnap]]] = {}
+
         self.deployments: dict[str, dict] = {}
         self.releases: dict[PkgKey, list[str]] = {}
         self._release_canons: dict[PkgKey, dict[object, str]] = {}
@@ -183,12 +412,29 @@ class State:
         self.yanked: dict[PkgKey, set[object]] = {}
         self.freezes: dict[str, list[tuple[int, int]]] = {}
         self.advisories: dict[str, dict] = {}
+        # Active (non-withdrawn) advisories by package — planner reads this.
         self.advisories_by_package: dict[PkgKey, list[str]] = {}
+        # All advisories ever published (including withdrawn) for timeline/history rebuilds.
+        self._all_advs_by_package: dict[PkgKey, list[str]] = {}
+        self._adv_events: dict[str, list[AdvEvent]] = {}
+        self._adv_meta: dict[str, tuple[int, int | None, int | None]] = {}  # aid -> (pub_seq, exp_seq, withdrawn_seq)
+
+        # Per-deployment timelines ordered by (day, seq)
+        self._dep_scans: dict[str, list[ScanEntry]] = {}
+        self._dep_scan_keys: dict[str, list[tuple[int, int]]] = {}
+        self._dep_changes: dict[str, list[ChangeEntry]] = {}
+        self._dep_init: dict[str, tuple[int, tuple[int, ...]]] = {}
+
+        # Acceptances: (deployment_id, advisory_id) -> [(from_day, until_day, seq), ...]
+        self._acceptances: dict[tuple[str, str], list[AccEntry]] = {}
+
         self.exposures: dict[tuple[str, str], dict] = {}
         self._dep_exposures: dict[str, set[str]] = {}
+        self._dep_exp_hist_aids: dict[str, set[str]] = {}
         self.plans: dict[int, dict] = {}
 
-        # Append-only history for as_of reads: key -> (days_list, vals_list)
+        # Incremental end-of-day history for the current view (cut_seq=None):
+        #   key -> (days_list, vals_list)
         self._exp_history: dict[tuple[str, str], tuple[list[int], list[ExpSnap | None]]] = {}
         self._dep_history: dict[str, tuple[list[int], list[DepSnap]]] = {}
 
@@ -199,6 +445,79 @@ class State:
         self.ops_token: str | None = None
         self.token_to_caller: dict[str, str] = {}
         self.used_tokens: set[str] = set()
+
+    # --- Sequence and cut bookkeeping ---
+
+    def _claim_seq(self) -> int:
+        self.seq += 1
+        self._pending_seq = self.seq
+        return self.seq
+
+    def note_accepted(self, day: int) -> None:
+        """Record an accepted 200/201 keyed write on day for seq/cut/high_day tracking."""
+        if self._pending_seq is not None:
+            s = self._pending_seq
+            self._pending_seq = None
+        else:
+            self.seq += 1
+            s = self.seq
+        if day > self.high_day:
+            self._day_cut_days.append(day)
+            self._day_cut_seqs.append(s)
+            self.high_day = day
+
+    def _cut_for_known(self, known: int | None) -> int | None:
+        if known is None:
+            return None
+        idx = bisect.bisect_right(self._day_cut_days, known)
+        if idx >= len(self._day_cut_seqs):
+            return None
+        return self._day_cut_seqs[idx]
+
+    def _dep_has_late_scan_after(self, did: str, read_day: int, cut_seq: int) -> bool:
+        keys = self._dep_scan_keys.get(did)
+        if not keys:
+            return False
+        idx = bisect.bisect_right(keys, (read_day, 1 << 62))
+        for i in range(idx - 1, -1, -1):
+            if keys[i][1] >= cut_seq:
+                return True
+        return False
+
+    def _dep_pkgs_at(self, did: str, read_day: int, cut_seq: int | None) -> dict[PkgKey, str]:
+        if cut_seq is None or not self._dep_has_late_scan_after(did, read_day, cut_seq):
+            snap = _lookup_hist(self._dep_history, did, read_day)
+            return _pkgs_from_dep_snap(snap)
+        if self._base_day is not None and read_day < self._base_day:
+            snap = _lookup_hist(self._base_dep_history, did, read_day)
+            return _pkgs_from_dep_snap(snap)
+        pkgs: dict[PkgKey, str] = {}
+        if self._base_day is not None:
+            base_snap = _lookup_hist(self._base_dep_history, did, self._base_day)
+            pkgs = _pkgs_from_dep_snap(base_snap)
+        scans = self._dep_scans.get(did)
+        if scans:
+            for sday, sseq, spkgs in scans:
+                if sday > read_day:
+                    break
+                if sseq < cut_seq:
+                    pkgs = spkgs
+        return pkgs
+
+    def _dep_crit_at(self, did: str, read_day: int, cut_seq: int | None) -> int:
+        if cut_seq is None:
+            snap = _lookup_hist(self._dep_history, did, read_day)
+            return snap[0] if snap is not None else self.deployments[did]["criticality"]
+        crit = self._dep_init[did][0] if did in self._dep_init else self.deployments[did]["criticality"]
+        for cday, cseq, ccrit, _cwins in self._dep_changes.get(did, ()):
+            if cday > read_day:
+                break
+            if cseq < cut_seq and ccrit is not None:
+                crit = ccrit
+        return crit
+
+    def _register_exp_hist_key(self, did: str, aid: str) -> None:
+        self._dep_exp_hist_aids.setdefault(did, set()).add(aid)
 
     @classmethod
     def empty(cls) -> "State":
@@ -280,12 +599,13 @@ class State:
                 "last_scan_day": None,
             }
             state.deployments[did] = dep
+            state._dep_init[did] = (crit, tuple(windows))
             _record_hist(state._dep_history, did, 0, _make_dep_snap(dep))
 
         return state
 
     def to_dict(self) -> dict:
-        """Serialize complete stage-3 state into a JSON-safe dictionary."""
+        """Serialize complete stage-4 state into a JSON-safe dictionary."""
         requires_out = []
         for (pk, c), reqs in sorted(
             self.requires.items(),
@@ -315,38 +635,68 @@ class State:
             for frm, until in sorted(self.freezes[did]):
                 freezes_out.append({"deployment_id": did, "from": frm, "until": until})
 
-        exp_hist_out = []
-        for k in sorted(self._exp_history):
-            days, vals = self._exp_history[k]
-            entries = []
-            for d, v in zip(days, vals):
-                if v is None:
-                    entries.append([d, None])
-                else:
-                    ver, via_t, opened, fix_by = v
-                    entries.append([d, [ver, list(via_t), opened, fix_by]])
-            exp_hist_out.append({
-                "deployment_id": k[0],
-                "advisory_id": k[1],
-                "entries": entries,
+        adv_meta_out = []
+        for aid in sorted(self.advisories):
+            pseq, eseq, wseq = self._adv_meta[aid]
+            adv_meta_out.append({
+                "advisory_id": aid,
+                "published_seq": pseq,
+                "exploited_seq": eseq,
+                "withdrawn_seq": wseq,
+                "events": _adv_events_to_json(self._adv_events[aid]),
             })
 
-        dep_hist_out = []
-        for did in sorted(self._dep_history):
-            days, vals = self._dep_history[did]
-            entries = []
-            for d, v in zip(days, vals):
-                crit, wins, pkgs_t, last_scan = v
-                entries.append([d, [crit, list(wins), [list(p) for p in pkgs_t], last_scan]])
-            dep_hist_out.append({
+        dep_scans_out = []
+        for did in sorted(self._dep_scans):
+            scans = self._dep_scans[did]
+            if not scans:
+                continue
+            dep_scans_out.append({
                 "deployment_id": did,
-                "entries": entries,
+                "scans": [
+                    [sday, sseq, [[pk[0], pk[1], spkgs[pk]] for pk in sorted(spkgs)]]
+                    for sday, sseq, spkgs in scans
+                ],
+            })
+
+        dep_changes_out = []
+        for did in sorted(self._dep_changes):
+            changes = self._dep_changes[did]
+            if not changes:
+                continue
+            dep_changes_out.append({
+                "deployment_id": did,
+                "changes": [
+                    [cday, cseq, ccrit, list(cwins) if cwins is not None else None]
+                    for cday, cseq, ccrit, cwins in changes
+                ],
+            })
+
+        dep_init_out = [
+            {"deployment_id": did, "criticality": self._dep_init[did][0], "windows": list(self._dep_init[did][1])}
+            for did in sorted(self._dep_init)
+        ]
+
+        acceptances_out = []
+        for k in sorted(self._acceptances):
+            entries = self._acceptances[k]
+            if not entries:
+                continue
+            acceptances_out.append({
+                "deployment_id": k[0],
+                "advisory_id": k[1],
+                "entries": [[frm, until, eseq] for frm, until, eseq in entries],
             })
 
         return {
-            "version": 3,
+            "version": 4,
             "high_day": self.high_day,
             "history_floor": self.history_floor,
+            "scan_floor": self.scan_floor,
+            "known_floor": self.known_floor,
+            "seq": self.seq,
+            "base_day": self._base_day,
+            "day_cuts": [[d, s] for d, s in zip(self._day_cut_days, self._day_cut_seqs)],
             "feed_token": self.feed_token,
             "scanner_token": self.scanner_token,
             "ops_token": self.ops_token,
@@ -356,19 +706,12 @@ class State:
             ],
             "used_tokens": sorted(self.used_tokens),
             "deployments": [
-                {
-                    "deployment_id": dep["deployment_id"],
-                    "team_id": dep["team_id"],
-                    "criticality": dep["criticality"],
-                    "windows": list(dep["windows"]),
-                    "packages": [
-                        {"ecosystem": pk[0], "package": pk[1], "version": dep["packages"][pk]}
-                        for pk in sorted(dep["packages"])
-                    ],
-                    "last_scan_day": dep["last_scan_day"],
-                }
-                for dep in (self.deployments[did] for did in sorted(self.deployments))
+                _format_deployment(self.deployments[did])
+                for did in sorted(self.deployments)
             ],
+            "dep_init": dep_init_out,
+            "dep_scans": dep_scans_out,
+            "dep_changes": dep_changes_out,
             "releases": [
                 {"ecosystem": pk[0], "package": pk[1], "versions": list(self.releases[pk])}
                 for pk in sorted(self.releases)
@@ -380,6 +723,8 @@ class State:
                 _copy_advisory(self.advisories[aid])
                 for aid in sorted(self.advisories)
             ],
+            "adv_meta": adv_meta_out,
+            "acceptances": acceptances_out,
             "exposures": [
                 {**self.exposures[k], "via": list(self.exposures[k]["via"])}
                 for k in sorted(self.exposures)
@@ -392,13 +737,327 @@ class State:
                 }
                 for p in (self.plans[d] for d in sorted(self.plans))
             ],
-            "exp_history": exp_hist_out,
-            "dep_history": dep_hist_out,
+            "exp_history": _dump_exp_hist(self._exp_history),
+            "dep_history": _dump_dep_hist(self._dep_history),
+            "base_exp_history": _dump_exp_hist(self._base_exp_history),
+            "base_dep_history": _dump_dep_hist(self._base_dep_history),
         }
 
     @classmethod
     def from_dict(cls, d) -> "State":
-        """Reconstruct and validate a stage-3 State from a to_dict() payload."""
+        """Reconstruct and validate a stage-4 State from a to_dict() payload."""
+        require_dict_keys(
+            d,
+            {
+                "version",
+                "high_day",
+                "history_floor",
+                "scan_floor",
+                "known_floor",
+                "seq",
+                "base_day",
+                "day_cuts",
+                "feed_token",
+                "scanner_token",
+                "ops_token",
+                "teams",
+                "used_tokens",
+                "deployments",
+                "dep_init",
+                "dep_scans",
+                "dep_changes",
+                "releases",
+                "requires",
+                "yanked",
+                "freezes",
+                "advisories",
+                "adv_meta",
+                "acceptances",
+                "exposures",
+                "plans",
+                "exp_history",
+                "dep_history",
+                "base_exp_history",
+                "base_dep_history",
+            },
+            name="state",
+        )
+        if require_int(d["version"], "version", 4, 4) != 4:
+            raise fail("unsupported state version")
+        high_day = require_int(d["high_day"], "high_day", 0)
+        history_floor = require_int(d["history_floor"], "history_floor", 0, high_day)
+        scan_floor = require_int(d["scan_floor"], "scan_floor", 0, high_day)
+        known_floor = require_int(d["known_floor"], "known_floor", 0, high_day)
+        seq = require_int(d["seq"], "seq", 0)
+        base_day = d["base_day"]
+        if base_day is not None:
+            base_day = require_int(base_day, "base_day", 0, high_day)
+
+        state = cls()
+        state.high_day = high_day
+        state.history_floor = history_floor
+        state.scan_floor = scan_floor
+        state.known_floor = known_floor
+        state.seq = seq
+        state._base_day = base_day
+
+        feed_tok = d["feed_token"]
+        scanner_tok = d["scanner_token"]
+        ops_tok = d["ops_token"]
+        list_fields = (
+            "day_cuts", "teams", "used_tokens", "deployments", "dep_init",
+            "dep_scans", "dep_changes", "releases", "requires", "yanked",
+            "freezes", "advisories", "adv_meta", "acceptances", "exposures",
+            "plans", "exp_history", "dep_history", "base_exp_history", "base_dep_history",
+        )
+        for name in list_fields:
+            if type(d[name]) is not list:
+                raise fail(f"{name} must be a list")
+
+        if feed_tok is None and scanner_tok is None and ops_tok is None:
+            if (
+                high_day != 0 or history_floor != 0 or scan_floor != 0
+                or known_floor != 0 or seq != 0 or base_day is not None
+                or any(d[name] for name in list_fields)
+            ):
+                raise fail("empty token state cannot have data")
+            return state
+
+        prev_cut_day = -1
+        prev_cut_seq = 0
+        for pair in d["day_cuts"]:
+            if type(pair) is not list or len(pair) != 2:
+                raise fail("invalid day_cuts entry")
+            cd = require_int(pair[0], "day_cuts day", 0, high_day)
+            cs = require_int(pair[1], "day_cuts seq", 1, max(seq, 1))
+            if cd <= prev_cut_day or cs < prev_cut_seq:
+                raise fail("day_cuts must be strictly increasing in day")
+            prev_cut_day = cd
+            prev_cut_seq = cs
+            state._day_cut_days.append(cd)
+            state._day_cut_seqs.append(cs)
+
+        cls._load_tokens_and_teams(state, feed_tok, scanner_tok, ops_tok, d["used_tokens"], d["teams"])
+        cls._load_releases_stage2(state, d["releases"])
+        cls._load_requires_stage3(state, d["requires"])
+        cls._load_yanked_stage2(state, d["yanked"])
+        cls._load_deployments_stage2(state, d["deployments"], high_day)
+        cls._load_freezes_stage2(state, d["freezes"])
+        cls._load_advisories_stage4(state, d["advisories"], high_day)
+
+        for item in d["dep_init"]:
+            require_dict_keys(item, {"deployment_id", "criticality", "windows"}, name="dep_init entry")
+            did = require_id(item["deployment_id"], "deployment_id")
+            if did not in state.deployments or did in state._dep_init:
+                raise fail("invalid dep_init entry")
+            crit = require_int(item["criticality"], "dep_init criticality", 1, 5)
+            wins = tuple(require_windows(item["windows"], "dep_init windows"))
+            state._dep_init[did] = (crit, wins)
+        for did, dep in state.deployments.items():
+            if did not in state._dep_init:
+                state._dep_init[did] = (dep["criticality"], tuple(dep["windows"]))
+
+        for item in d["dep_scans"]:
+            require_dict_keys(item, {"deployment_id", "scans"}, name="dep_scans entry")
+            did = require_id(item["deployment_id"], "deployment_id")
+            if did not in state.deployments or did in state._dep_scans:
+                raise fail("invalid dep_scans entry")
+            raw_scans = item["scans"]
+            if type(raw_scans) is not list:
+                raise fail("scans must be a list")
+            scans: list[ScanEntry] = []
+            skeys: list[tuple[int, int]] = []
+            prev_key: tuple[int, int] = (-1, -1)
+            for se in raw_scans:
+                if type(se) is not list or len(se) != 3:
+                    raise fail("invalid scan entry")
+                sday = require_int(se[0], "scan day", 0, high_day)
+                sseq = require_int(se[1], "scan seq", 0, seq)
+                if (sday, sseq) <= prev_key:
+                    raise fail("dep_scans must be strictly increasing by (day, seq)")
+                prev_key = (sday, sseq)
+                pkgs_raw = se[2]
+                if type(pkgs_raw) is not list:
+                    raise fail("scan packages must be a list")
+                pkgs: dict[PkgKey, str] = {}
+                for pe in pkgs_raw:
+                    if type(pe) is not list or len(pe) != 3:
+                        raise fail("invalid scan package entry")
+                    peco = require_ecosystem(pe[0], "scan ecosystem")
+                    ppkg = require_package(pe[1], "scan package")
+                    pver = require_version(pe[2], peco, "scan version")
+                    pk = (peco, ppkg)
+                    if pk in pkgs:
+                        raise fail("duplicate scan package")
+                    if versions.canon(peco, pver) not in state._release_canons.get(pk, ()):
+                        raise fail("scan references unreleased version")
+                    pkgs[pk] = pver
+                scans.append((sday, sseq, pkgs))
+                skeys.append((sday, sseq))
+            state._dep_scans[did] = scans
+            state._dep_scan_keys[did] = skeys
+
+        for item in d["dep_changes"]:
+            require_dict_keys(item, {"deployment_id", "changes"}, name="dep_changes entry")
+            did = require_id(item["deployment_id"], "deployment_id")
+            if did not in state.deployments or did in state._dep_changes:
+                raise fail("invalid dep_changes entry")
+            raw_changes = item["changes"]
+            if type(raw_changes) is not list:
+                raise fail("changes must be a list")
+            changes: list[ChangeEntry] = []
+            prev_key = (-1, -1)
+            for ce in raw_changes:
+                if type(ce) is not list or len(ce) != 4:
+                    raise fail("invalid change entry")
+                cday = require_int(ce[0], "change day", 0, high_day)
+                cseq = require_int(ce[1], "change seq", 0, seq)
+                if (cday, cseq) <= prev_key:
+                    raise fail("dep_changes must be strictly increasing by (day, seq)")
+                prev_key = (cday, cseq)
+                ccrit = ce[2]
+                if ccrit is not None:
+                    ccrit = require_int(ccrit, "change criticality", 1, 5)
+                cwins = ce[3]
+                if cwins is not None:
+                    cwins = tuple(require_windows(cwins, "change windows"))
+                changes.append((cday, cseq, ccrit, cwins))
+            state._dep_changes[did] = changes
+
+        seen_meta: set[str] = set()
+        for item in d["adv_meta"]:
+            require_dict_keys(
+                item,
+                {"advisory_id", "published_seq", "exploited_seq", "withdrawn_seq", "events"},
+                name="adv_meta entry",
+            )
+            aid = require_id(item["advisory_id"], "advisory_id")
+            if aid not in state.advisories or aid in seen_meta:
+                raise fail("invalid adv_meta advisory_id")
+            seen_meta.add(aid)
+            eco = state.advisories[aid]["ecosystem"]
+            pseq = require_int(item["published_seq"], "published_seq", 0, seq)
+            eseq = item["exploited_seq"]
+            if eseq is not None:
+                eseq = require_int(eseq, "exploited_seq", 0, seq)
+            wseq = item["withdrawn_seq"]
+            if wseq is not None:
+                wseq = require_int(wseq, "withdrawn_seq", 0, seq)
+            raw_events = item["events"]
+            if type(raw_events) is not list or len(raw_events) == 0:
+                raise fail("adv_meta events must be a non-empty list")
+            events: list[AdvEvent] = []
+            prev_ek: tuple[int, int] = (-1, -1)
+            for ev in raw_events:
+                if type(ev) is not list or len(ev) != 5:
+                    raise fail("invalid adv_meta event")
+                eday = require_int(ev[0], "event day", 0, high_day)
+                eseq_ev = require_int(ev[1], "event seq", 0, seq)
+                if (eday, eseq_ev) <= prev_ek:
+                    raise fail("adv_meta events must be strictly increasing by (day, seq)")
+                prev_ek = (eday, eseq_ev)
+                kind = ev[2]
+                if kind not in ("pub", "amend", "withdraw"):
+                    raise fail("invalid adv_meta event kind")
+                eranges = ev[3]
+                if eranges is not None:
+                    eranges = _validate_ranges(eranges, eco)
+                esev = ev[4]
+                if esev is not None:
+                    esev = require_int(esev, "event severity", 0, 100)
+                if kind == "pub" and (eranges is None or esev is None):
+                    raise fail("pub event requires ranges and severity")
+                if kind == "amend" and eranges is None and esev is None:
+                    raise fail("amend event requires ranges or severity")
+                if kind == "withdraw" and (eranges is not None or esev is not None):
+                    raise fail("withdraw event cannot have ranges or severity")
+                events.append((eday, eseq_ev, kind, eranges, esev))
+            state._adv_meta[aid] = (pseq, eseq, wseq)
+            state._adv_events[aid] = events
+
+        if len(seen_meta) != len(state.advisories):
+            raise fail("missing adv_meta entries")
+
+        for item in d["acceptances"]:
+            require_dict_keys(item, {"deployment_id", "advisory_id", "entries"}, name="acceptance group")
+            did = require_id(item["deployment_id"], "deployment_id")
+            aid = require_id(item["advisory_id"], "advisory_id")
+            if did not in state.deployments or aid not in state.advisories:
+                raise fail("acceptance references unknown deployment or advisory")
+            key = (did, aid)
+            if key in state._acceptances:
+                raise fail("duplicate acceptance group")
+            raw_entries = item["entries"]
+            if type(raw_entries) is not list:
+                raise fail("acceptance entries must be a list")
+            accs: list[AccEntry] = []
+            for ae in raw_entries:
+                if type(ae) is not list or len(ae) != 3:
+                    raise fail("invalid acceptance entry")
+                frm = require_int(ae[0], "acceptance from", 0, high_day)
+                until = require_int(ae[1], "acceptance until", frm)
+                aseq = require_int(ae[2], "acceptance seq", 0, seq)
+                accs.append((frm, until, aseq))
+            state._acceptances[key] = accs
+
+        for item in d["exposures"]:
+            require_dict_keys(
+                item,
+                {"deployment_id", "advisory_id", "ecosystem", "package", "version", "via", "opened_day", "fix_by"},
+                name="exposure",
+            )
+            did = require_id(item["deployment_id"], "deployment_id")
+            aid = require_id(item["advisory_id"], "advisory_id")
+            if did not in state.deployments or aid not in state.advisories:
+                raise fail("exposure references unknown deployment or advisory")
+            key = (did, aid)
+            if key in state.exposures:
+                raise fail("duplicate exposure")
+            adv = state.advisories[aid]
+            if adv["withdrawn_day"] is not None:
+                raise fail("exposure references withdrawn advisory")
+            eco = require_ecosystem(item["ecosystem"], "exposure ecosystem")
+            pkg = require_package(item["package"], "exposure package")
+            if eco != adv["ecosystem"] or pkg != adv["package"]:
+                raise fail("exposure package mismatch")
+            ver = require_version(item["version"], eco, "exposure version")
+            if state.deployments[did]["packages"].get((eco, pkg)) != ver:
+                raise fail("exposure version does not match deployment")
+            if not versions.in_ranges(eco, ver, adv["ranges"]):
+                raise fail("exposure version is not in advisory ranges")
+            via_raw = item["via"]
+            if type(via_raw) is not list:
+                raise fail("exposure via must be a list")
+            via = [require_package(v, "via entry") for v in via_raw]
+            opened = require_int(item["opened_day"], "opened_day", 0, high_day)
+            fix_by = require_int(item["fix_by"], "fix_by", 0)
+            if fix_by != opened + _fix_window(adv["severity"]):
+                raise fail("exposure fix_by mismatch")
+            state.exposures[key] = {
+                "deployment_id": did,
+                "advisory_id": aid,
+                "ecosystem": eco,
+                "package": pkg,
+                "version": ver,
+                "via": via,
+                "opened_day": opened,
+                "fix_by": fix_by,
+            }
+            state._dep_exposures.setdefault(did, set()).add(aid)
+
+        cls._load_plans_stage2(state, d["plans"], high_day)
+        state._exp_history = _validate_exp_hist_raw(d["exp_history"], state, high_day, "exp_history")
+        for did, aid in state._exp_history:
+            state._register_exp_hist_key(did, aid)
+        state._dep_history = _validate_dep_hist_raw(d["dep_history"], state, high_day, "dep_history")
+        state._base_exp_history = _validate_exp_hist_raw(d["base_exp_history"], state, high_day, "base_exp_history")
+        state._base_dep_history = _validate_dep_hist_raw(d["base_dep_history"], state, high_day, "base_dep_history")
+
+        return state
+
+    @classmethod
+    def from_stage3_dict(cls, d) -> "State":
+        """Build a stage-4 State from a stage-3 to_dict() payload."""
         require_dict_keys(
             d,
             {
@@ -421,95 +1080,56 @@ class State:
                 "exp_history",
                 "dep_history",
             },
-            name="state",
+            name="stage-3 state",
         )
         if require_int(d["version"], "version", 3, 3) != 3:
-            raise fail("unsupported state version")
+            raise fail("unsupported stage-3 state version")
         high_day = require_int(d["high_day"], "high_day", 0)
         history_floor = require_int(d["history_floor"], "history_floor", 0, high_day)
 
         state = cls()
         state.high_day = high_day
         state.history_floor = history_floor
+        state.scan_floor = high_day
+        state.known_floor = high_day
+        state._base_day = high_day
 
         feed_tok = d["feed_token"]
         scanner_tok = d["scanner_token"]
         ops_tok = d["ops_token"]
-        teams_raw = d["teams"]
-        used_raw = d["used_tokens"]
-        deps_raw = d["deployments"]
-        releases_raw = d["releases"]
-        requires_raw = d["requires"]
-        yanked_raw = d["yanked"]
-        freezes_raw = d["freezes"]
-        advs_raw = d["advisories"]
-        exps_raw = d["exposures"]
-        plans_raw = d["plans"]
-        exp_hist_raw = d["exp_history"]
-        dep_hist_raw = d["dep_history"]
-
-        for name, val in (
-            ("teams", teams_raw),
-            ("used_tokens", used_raw),
-            ("deployments", deps_raw),
-            ("releases", releases_raw),
-            ("requires", requires_raw),
-            ("yanked", yanked_raw),
-            ("freezes", freezes_raw),
-            ("advisories", advs_raw),
-            ("exposures", exps_raw),
-            ("plans", plans_raw),
-            ("exp_history", exp_hist_raw),
-            ("dep_history", dep_hist_raw),
+        for name in (
+            "teams", "used_tokens", "deployments", "releases", "requires",
+            "yanked", "freezes", "advisories", "exposures", "plans",
+            "exp_history", "dep_history",
         ):
-            if type(val) is not list:
+            if type(d[name]) is not list:
                 raise fail(f"{name} must be a list")
 
         if feed_tok is None and scanner_tok is None and ops_tok is None:
             if (
-                high_day != 0
-                or history_floor != 0
-                or teams_raw
-                or used_raw
-                or deps_raw
-                or releases_raw
-                or requires_raw
-                or yanked_raw
-                or freezes_raw
-                or advs_raw
-                or exps_raw
-                or plans_raw
-                or exp_hist_raw
-                or dep_hist_raw
+                high_day != 0 or history_floor != 0
+                or any(d[name] for name in (
+                    "teams", "used_tokens", "deployments", "releases", "requires",
+                    "yanked", "freezes", "advisories", "exposures", "plans",
+                    "exp_history", "dep_history",
+                ))
             ):
                 raise fail("empty token state cannot have data")
+            state._base_day = None
             return state
 
-        cls._load_tokens_and_teams(state, feed_tok, scanner_tok, ops_tok, used_raw, teams_raw)
-        cls._load_releases_stage2(state, releases_raw)
+        cls._load_tokens_and_teams(state, feed_tok, scanner_tok, ops_tok, d["used_tokens"], d["teams"])
+        cls._load_releases_stage2(state, d["releases"])
+        cls._load_requires_stage3(state, d["requires"])
+        cls._load_yanked_stage2(state, d["yanked"])
+        cls._load_deployments_stage2(state, d["deployments"], high_day)
+        cls._load_freezes_stage2(state, d["freezes"])
+        cls._load_advisories_stage2(state, d["advisories"], high_day)
 
-        for entry in requires_raw:
-            require_dict_keys(entry, {"ecosystem", "package", "version", "requires"}, name="requires entry")
-            eco = require_ecosystem(entry["ecosystem"], "requires ecosystem")
-            pkg = require_package(entry["package"], "requires package")
-            ver = require_version(entry["version"], eco, "requires version")
-            pk = (eco, pkg)
-            cmap = state._release_canons.get(pk)
-            c = versions.canon(eco, ver)
-            if cmap is None or c not in cmap:
-                raise fail("requires references unreleased version")
-            if (pk, c) in state.requires:
-                raise fail("duplicate requires entry")
-            reqs = _validate_requires(entry["requires"], eco, pkg)
-            if reqs:
-                state.requires[(pk, c)] = reqs
+        for did, dep in state.deployments.items():
+            state._dep_init[did] = (dep["criticality"], tuple(dep["windows"]))
 
-        cls._load_yanked_stage2(state, yanked_raw)
-        cls._load_deployments_stage2(state, deps_raw, high_day)
-        cls._load_freezes_stage2(state, freezes_raw)
-        cls._load_advisories_stage2(state, advs_raw, high_day)
-
-        for item in exps_raw:
+        for item in d["exposures"]:
             require_dict_keys(
                 item,
                 {"deployment_id", "advisory_id", "ecosystem", "package", "version", "via", "opened_day", "fix_by"},
@@ -552,95 +1172,19 @@ class State:
             }
             state._dep_exposures.setdefault(did, set()).add(aid)
 
-        cls._load_plans_stage2(state, plans_raw, high_day)
-
-        for item in exp_hist_raw:
-            require_dict_keys(item, {"deployment_id", "advisory_id", "entries"}, name="exp_history entry")
-            did = require_id(item["deployment_id"], "deployment_id")
-            aid = require_id(item["advisory_id"], "advisory_id")
-            if did not in state.deployments or aid not in state.advisories:
-                raise fail("exp_history references unknown deployment or advisory")
-            key = (did, aid)
-            if key in state._exp_history:
-                raise fail("duplicate exp_history key")
-            entries = item["entries"]
-            if type(entries) is not list or len(entries) == 0:
-                raise fail("exp_history entries must be a non-empty list")
-            eco = state.advisories[aid]["ecosystem"]
-            days: list[int] = []
-            vals: list[ExpSnap | None] = []
-            prev_day = -1
-            for pair in entries:
-                if type(pair) is not list or len(pair) != 2:
-                    raise fail("invalid exp_history entry")
-                eday = require_int(pair[0], "exp_history day", 0, high_day)
-                if eday <= prev_day:
-                    raise fail("exp_history days must be strictly increasing")
-                prev_day = eday
-                raw_val = pair[1]
-                if raw_val is None:
-                    vals.append(None)
-                else:
-                    if type(raw_val) is not list or len(raw_val) != 4:
-                        raise fail("invalid exp_history value")
-                    ver = require_version(raw_val[0], eco, "exp_history version")
-                    if type(raw_val[1]) is not list:
-                        raise fail("exp_history via must be a list")
-                    via_t = tuple(require_package(v, "exp_history via") for v in raw_val[1])
-                    opened = require_int(raw_val[2], "exp_history opened_day", 0, eday)
-                    fix_by = require_int(raw_val[3], "exp_history fix_by", 0)
-                    vals.append((ver, via_t, opened, fix_by))
-                days.append(eday)
-            state._exp_history[key] = (days, vals)
-
-        for item in dep_hist_raw:
-            require_dict_keys(item, {"deployment_id", "entries"}, name="dep_history entry")
-            did = require_id(item["deployment_id"], "deployment_id")
-            if did not in state.deployments:
-                raise fail("dep_history references unknown deployment")
-            if did in state._dep_history:
-                raise fail("duplicate dep_history deployment_id")
-            entries = item["entries"]
-            if type(entries) is not list or len(entries) == 0:
-                raise fail("dep_history entries must be a non-empty list")
-            days = []
-            dep_vals: list[DepSnap] = []
-            prev_day = -1
-            for pair in entries:
-                if type(pair) is not list or len(pair) != 2:
-                    raise fail("invalid dep_history entry")
-                dday = require_int(pair[0], "dep_history day", 0, high_day)
-                if dday <= prev_day:
-                    raise fail("dep_history days must be strictly increasing")
-                prev_day = dday
-                raw_val = pair[1]
-                if type(raw_val) is not list or len(raw_val) != 4:
-                    raise fail("invalid dep_history value")
-                crit = require_int(raw_val[0], "dep_history criticality", 1, 5)
-                wins = tuple(require_windows(raw_val[1], "dep_history windows"))
-                pkgs_raw = raw_val[2]
-                if type(pkgs_raw) is not list:
-                    raise fail("dep_history packages must be a list")
-                pkgs_list: list[tuple[str, str, str]] = []
-                for pe in pkgs_raw:
-                    if type(pe) is not list or len(pe) != 3:
-                        raise fail("invalid dep_history package entry")
-                    peco = require_ecosystem(pe[0], "dep_history ecosystem")
-                    ppkg = require_package(pe[1], "dep_history package")
-                    pver = require_version(pe[2], peco, "dep_history version")
-                    pkgs_list.append((peco, ppkg, pver))
-                last_scan = raw_val[3]
-                if last_scan is not None:
-                    require_int(last_scan, "dep_history last_scan_day", 0, dday)
-                days.append(dday)
-                dep_vals.append((crit, wins, tuple(pkgs_list), last_scan))
-            state._dep_history[did] = (days, dep_vals)
+        cls._load_plans_stage2(state, d["plans"], high_day)
+        state._exp_history = _validate_exp_hist_raw(d["exp_history"], state, high_day, "exp_history")
+        state._dep_history = _validate_dep_hist_raw(d["dep_history"], state, high_day, "dep_history")
+        state._base_exp_history = {k: (list(ds), list(vs)) for k, (ds, vs) in state._exp_history.items()}
+        state._base_dep_history = {k: (list(ds), list(vs)) for k, (ds, vs) in state._dep_history.items()}
+        for did, aid in state._exp_history:
+            state._register_exp_hist_key(did, aid)
 
         return state
 
     @classmethod
     def from_stage2_dict(cls, d) -> "State":
-        """Build a stage-3 State from a stage-2 to_dict() payload."""
+        """Build a stage-4 State from a stage-2 to_dict() payload."""
         require_dict_keys(
             d,
             {
@@ -668,58 +1212,40 @@ class State:
         state = cls()
         state.high_day = high_day
         state.history_floor = high_day
+        state.scan_floor = high_day
+        state.known_floor = high_day
+        state._base_day = high_day
 
         feed_tok = d["feed_token"]
         scanner_tok = d["scanner_token"]
         ops_tok = d["ops_token"]
-        teams_raw = d["teams"]
-        used_raw = d["used_tokens"]
-        deps_raw = d["deployments"]
-        releases_raw = d["releases"]
-        yanked_raw = d["yanked"]
-        freezes_raw = d["freezes"]
-        advs_raw = d["advisories"]
-        exps_raw = d["exposures"]
-        plans_raw = d["plans"]
-
-        for name, val in (
-            ("teams", teams_raw),
-            ("used_tokens", used_raw),
-            ("deployments", deps_raw),
-            ("releases", releases_raw),
-            ("yanked", yanked_raw),
-            ("freezes", freezes_raw),
-            ("advisories", advs_raw),
-            ("exposures", exps_raw),
-            ("plans", plans_raw),
+        for name in (
+            "teams", "used_tokens", "deployments", "releases", "yanked",
+            "freezes", "advisories", "exposures", "plans",
         ):
-            if type(val) is not list:
+            if type(d[name]) is not list:
                 raise fail(f"{name} must be a list")
 
         if feed_tok is None and scanner_tok is None and ops_tok is None:
-            if (
-                high_day != 0
-                or teams_raw
-                or used_raw
-                or deps_raw
-                or releases_raw
-                or yanked_raw
-                or freezes_raw
-                or advs_raw
-                or exps_raw
-                or plans_raw
-            ):
+            if high_day != 0 or any(d[name] for name in (
+                "teams", "used_tokens", "deployments", "releases", "yanked",
+                "freezes", "advisories", "exposures", "plans",
+            )):
                 raise fail("empty token state cannot have data")
+            state._base_day = None
             return state
 
-        cls._load_tokens_and_teams(state, feed_tok, scanner_tok, ops_tok, used_raw, teams_raw)
-        cls._load_releases_stage2(state, releases_raw)
-        cls._load_yanked_stage2(state, yanked_raw)
-        cls._load_deployments_stage2(state, deps_raw, high_day)
-        cls._load_freezes_stage2(state, freezes_raw)
-        cls._load_advisories_stage2(state, advs_raw, high_day)
+        cls._load_tokens_and_teams(state, feed_tok, scanner_tok, ops_tok, d["used_tokens"], d["teams"])
+        cls._load_releases_stage2(state, d["releases"])
+        cls._load_yanked_stage2(state, d["yanked"])
+        cls._load_deployments_stage2(state, d["deployments"], high_day)
+        cls._load_freezes_stage2(state, d["freezes"])
+        cls._load_advisories_stage2(state, d["advisories"], high_day)
 
-        for item in exps_raw:
+        for did, dep in state.deployments.items():
+            state._dep_init[did] = (dep["criticality"], tuple(dep["windows"]))
+
+        for item in d["exposures"]:
             require_dict_keys(
                 item,
                 {"deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day", "fix_by"},
@@ -758,13 +1284,13 @@ class State:
             }
             state._dep_exposures.setdefault(did, set()).add(aid)
 
-        cls._load_plans_stage2(state, plans_raw, high_day)
+        cls._load_plans_stage2(state, d["plans"], high_day)
         state._seed_history_at(high_day)
         return state
 
     @classmethod
     def from_stage1_dict(cls, d) -> "State":
-        """Build a stage-3 State from a stage-1 to_dict() payload (all packages in plain)."""
+        """Build a stage-4 State from a stage-1 to_dict() payload (all packages in plain)."""
         require_dict_keys(
             d,
             {
@@ -790,48 +1316,28 @@ class State:
         state = cls()
         state.high_day = high_day
         state.history_floor = high_day
+        state.scan_floor = high_day
+        state.known_floor = high_day
+        state._base_day = high_day
 
         feed_tok = d["feed_token"]
         scanner_tok = d["scanner_token"]
         ops_tok = d["ops_token"]
-        teams_raw = d["teams"]
-        used_raw = d["used_tokens"]
-        deps_raw = d["deployments"]
-        releases_raw = d["releases"]
-        advs_raw = d["advisories"]
-        exps_raw = d["exposures"]
-        plans_raw = d["plans"]
-
-        for name, val in (
-            ("teams", teams_raw),
-            ("used_tokens", used_raw),
-            ("deployments", deps_raw),
-            ("advisories", advs_raw),
-            ("exposures", exps_raw),
-            ("plans", plans_raw),
-        ):
-            if type(val) is not list:
+        for name in ("teams", "used_tokens", "deployments", "advisories", "exposures", "plans"):
+            if type(d[name]) is not list:
                 raise fail(f"{name} must be a list")
-        if type(releases_raw) is not dict:
+        if type(d["releases"]) is not dict:
             raise fail("releases must be an object")
 
         if feed_tok is None and scanner_tok is None and ops_tok is None:
-            if (
-                high_day != 0
-                or teams_raw
-                or used_raw
-                or deps_raw
-                or releases_raw
-                or advs_raw
-                or exps_raw
-                or plans_raw
-            ):
+            if high_day != 0 or d["releases"] or any(d[name] for name in ("teams", "used_tokens", "deployments", "advisories", "exposures", "plans")):
                 raise fail("empty token state cannot have data")
+            state._base_day = None
             return state
 
-        cls._load_tokens_and_teams(state, feed_tok, scanner_tok, ops_tok, used_raw, teams_raw)
+        cls._load_tokens_and_teams(state, feed_tok, scanner_tok, ops_tok, d["used_tokens"], d["teams"])
 
-        for pkg, vers in releases_raw.items():
+        for pkg, vers in d["releases"].items():
             require_package(pkg, "releases package")
             if type(vers) is not list or len(vers) == 0:
                 raise fail("releases list must be non-empty")
@@ -846,17 +1352,10 @@ class State:
             state._release_canons[pk] = cmap
             state.releases[pk] = sorted(cmap.values(), key=lambda x: versions.sort_key("plain", x))
 
-        for item in deps_raw:
+        for item in d["deployments"]:
             require_dict_keys(
                 item,
-                {
-                    "deployment_id",
-                    "team_id",
-                    "criticality",
-                    "windows",
-                    "packages",
-                    "last_scan_day",
-                },
+                {"deployment_id", "team_id", "criticality", "windows", "packages", "last_scan_day"},
                 name="deployment",
             )
             did = require_id(item["deployment_id"], "deployment_id")
@@ -889,19 +1388,12 @@ class State:
                 "packages": clean_pkgs,
                 "last_scan_day": last_scan,
             }
+            state._dep_init[did] = (crit, tuple(windows))
 
-        for item in advs_raw:
+        for item in d["advisories"]:
             require_dict_keys(
                 item,
-                {
-                    "advisory_id",
-                    "package",
-                    "ranges",
-                    "severity",
-                    "likelihood",
-                    "published_day",
-                    "exploited_day",
-                },
+                {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"},
                 name="advisory",
             )
             aid = require_id(item["advisory_id"], "advisory_id")
@@ -915,7 +1407,7 @@ class State:
             exp_day = item["exploited_day"]
             if exp_day is not None:
                 require_int(exp_day, "exploited_day", pub_day, high_day)
-            state.advisories[aid] = {
+            adv = {
                 "advisory_id": aid,
                 "ecosystem": "plain",
                 "package": pkg,
@@ -924,10 +1416,17 @@ class State:
                 "likelihood": lik,
                 "published_day": pub_day,
                 "exploited_day": exp_day,
+                "amended_day": None,
+                "withdrawn_day": None,
             }
-            state.advisories_by_package.setdefault(("plain", pkg), []).append(aid)
+            state.advisories[aid] = adv
+            pk = ("plain", pkg)
+            state.advisories_by_package.setdefault(pk, []).append(aid)
+            state._all_advs_by_package.setdefault(pk, []).append(aid)
+            state._adv_meta[aid] = (0, 0 if exp_day is not None else None, None)
+            state._adv_events[aid] = [(pub_day, 0, "pub", _copy_ranges(ranges), sev)]
 
-        for item in exps_raw:
+        for item in d["exposures"]:
             require_dict_keys(
                 item,
                 {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by"},
@@ -965,7 +1464,7 @@ class State:
             }
             state._dep_exposures.setdefault(did, set()).add(aid)
 
-        for item in plans_raw:
+        for item in d["plans"]:
             require_dict_keys(item, {"day", "slots", "upgrades"}, name="plan")
             pday = require_int(item["day"], "plan day", 0, high_day)
             if pday in state.plans:
@@ -995,9 +1494,14 @@ class State:
 
     def _seed_history_at(self, day: int) -> None:
         for did, dep in self.deployments.items():
-            _record_hist(self._dep_history, did, day, _make_dep_snap(dep))
+            snap = _make_dep_snap(dep)
+            _record_hist(self._dep_history, did, day, snap)
+            _record_hist(self._base_dep_history, did, day, snap)
         for k, exp in self.exposures.items():
-            _record_hist(self._exp_history, k, day, _make_exp_snap(exp))
+            snap = _make_exp_snap(exp)
+            _record_hist(self._exp_history, k, day, snap)
+            _record_hist(self._base_exp_history, k, day, snap)
+            self._register_exp_hist_key(k[0], k[1])
 
     @staticmethod
     def _load_tokens_and_teams(
@@ -1065,6 +1569,24 @@ class State:
             state.releases[pk] = sorted(cmap.values(), key=lambda x: versions.sort_key(eco, x))
 
     @staticmethod
+    def _load_requires_stage3(state: "State", requires_raw: list) -> None:
+        for entry in requires_raw:
+            require_dict_keys(entry, {"ecosystem", "package", "version", "requires"}, name="requires entry")
+            eco = require_ecosystem(entry["ecosystem"], "requires ecosystem")
+            pkg = require_package(entry["package"], "requires package")
+            ver = require_version(entry["version"], eco, "requires version")
+            pk = (eco, pkg)
+            cmap = state._release_canons.get(pk)
+            c = versions.canon(eco, ver)
+            if cmap is None or c not in cmap:
+                raise fail("requires references unreleased version")
+            if (pk, c) in state.requires:
+                raise fail("duplicate requires entry")
+            reqs = _validate_requires(entry["requires"], eco, pkg)
+            if reqs:
+                state.requires[(pk, c)] = reqs
+
+    @staticmethod
     def _load_yanked_stage2(state: "State", yanked_raw: list) -> None:
         for entry in yanked_raw:
             require_dict_keys(entry, {"ecosystem", "package", "versions"}, name="yanked group")
@@ -1095,14 +1617,7 @@ class State:
         for item in deps_raw:
             require_dict_keys(
                 item,
-                {
-                    "deployment_id",
-                    "team_id",
-                    "criticality",
-                    "windows",
-                    "packages",
-                    "last_scan_day",
-                },
+                {"deployment_id", "team_id", "criticality", "windows", "packages", "last_scan_day"},
                 name="deployment",
             )
             did = require_id(item["deployment_id"], "deployment_id")
@@ -1157,14 +1672,8 @@ class State:
             require_dict_keys(
                 item,
                 {
-                    "advisory_id",
-                    "ecosystem",
-                    "package",
-                    "ranges",
-                    "severity",
-                    "likelihood",
-                    "published_day",
-                    "exploited_day",
+                    "advisory_id", "ecosystem", "package", "ranges",
+                    "severity", "likelihood", "published_day", "exploited_day",
                 },
                 name="advisory",
             )
@@ -1189,8 +1698,61 @@ class State:
                 "likelihood": lik,
                 "published_day": pub_day,
                 "exploited_day": exp_day,
+                "amended_day": None,
+                "withdrawn_day": None,
             }
-            state.advisories_by_package.setdefault((eco, pkg), []).append(aid)
+            pk = (eco, pkg)
+            state.advisories_by_package.setdefault(pk, []).append(aid)
+            state._all_advs_by_package.setdefault(pk, []).append(aid)
+            state._adv_meta[aid] = (0, 0 if exp_day is not None else None, None)
+            state._adv_events[aid] = [(pub_day, 0, "pub", _copy_ranges(ranges), sev)]
+
+    @staticmethod
+    def _load_advisories_stage4(state: "State", advs_raw: list, high_day: int) -> None:
+        for item in advs_raw:
+            require_dict_keys(
+                item,
+                {
+                    "advisory_id", "ecosystem", "package", "ranges",
+                    "severity", "likelihood", "published_day", "exploited_day",
+                    "amended_day", "withdrawn_day",
+                },
+                name="advisory",
+            )
+            aid = require_id(item["advisory_id"], "advisory_id")
+            if aid in state.advisories:
+                raise fail(f"duplicate advisory_id: {aid}")
+            eco = require_ecosystem(item["ecosystem"], "advisory ecosystem")
+            pkg = require_package(item["package"], "advisory package")
+            ranges = _validate_ranges(item["ranges"], eco)
+            sev = require_int(item["severity"], "severity", 0, 100)
+            lik = require_int(item["likelihood"], "likelihood", 0, 1000)
+            pub_day = require_int(item["published_day"], "published_day", 0, high_day)
+            exp_day = item["exploited_day"]
+            if exp_day is not None:
+                require_int(exp_day, "exploited_day", pub_day, high_day)
+            amended_day = item["amended_day"]
+            if amended_day is not None:
+                require_int(amended_day, "amended_day", pub_day, high_day)
+            withdrawn_day = item["withdrawn_day"]
+            if withdrawn_day is not None:
+                require_int(withdrawn_day, "withdrawn_day", pub_day, high_day)
+            state.advisories[aid] = {
+                "advisory_id": aid,
+                "ecosystem": eco,
+                "package": pkg,
+                "ranges": ranges,
+                "severity": sev,
+                "likelihood": lik,
+                "published_day": pub_day,
+                "exploited_day": exp_day,
+                "amended_day": amended_day,
+                "withdrawn_day": withdrawn_day,
+            }
+            pk = (eco, pkg)
+            state._all_advs_by_package.setdefault(pk, []).append(aid)
+            if withdrawn_day is None:
+                state.advisories_by_package.setdefault(pk, []).append(aid)
 
     @staticmethod
     def _load_plans_stage2(state: "State", plans_raw: list, high_day: int) -> None:
@@ -1253,6 +1815,21 @@ class State:
                 return True
         return False
 
+    def accepted_on(self, dep_id: str, adv_id: str, day: int) -> int | None:
+        """Return the highest acceptance `until` covering (dep_id, adv_id) on day, or None."""
+        return self._accepted_on_cut(dep_id, adv_id, day, None)
+
+    def _accepted_on_cut(self, dep_id: str, adv_id: str, day: int, cut_seq: int | None) -> int | None:
+        accs = self._acceptances.get((dep_id, adv_id))
+        if not accs:
+            return None
+        best: int | None = None
+        for frm, until, aseq in accs:
+            if frm <= day <= until and (cut_seq is None or aseq < cut_seq):
+                if best is None or until > best:
+                    best = until
+        return best
+
     def needs(self, pk: PkgKey, version_text: str) -> ReqList:
         """Return list of (dep_pk, range_dict) required by the release matching version_text."""
         cmap = self._release_canons.get(pk)
@@ -1270,15 +1847,9 @@ class State:
             return False
         return versions.in_ranges(pk[0], version_text, [range_dict])
 
-    def via(self, deployment_id: str) -> dict[PkgKey, list[str]]:
-        """Compute top-level package names reaching each running package on deployment_id."""
-        dep = self.deployments.get(deployment_id)
-        if dep is None:
-            return {}
-        dep_pkgs = dep["packages"]
+    def _via_for_packages(self, dep_pkgs: dict[PkgKey, str]) -> dict[PkgKey, list[str]]:
         if not dep_pkgs:
             return {}
-
         adj: dict[PkgKey, list[PkgKey]] = {}
         has_parent: set[PkgKey] = set()
         for pk, ver in dep_pkgs.items():
@@ -1310,6 +1881,13 @@ class State:
 
         return {pk: sorted(names) for pk, names in reached.items()}
 
+    def via(self, deployment_id: str) -> dict[PkgKey, list[str]]:
+        """Compute top-level package names reaching each running package on deployment_id."""
+        dep = self.deployments.get(deployment_id)
+        if dep is None:
+            return {}
+        return self._via_for_packages(dep["packages"])
+
     def _refresh_deployment_via(self, deployment_id: str, day: int) -> None:
         aids = self._dep_exposures.get(deployment_id)
         if not aids:
@@ -1322,9 +1900,22 @@ class State:
             if exp["via"] != new_via:
                 exp["via"] = new_via
                 _record_hist(self._exp_history, key, day, _make_exp_snap(exp))
+                self._register_exp_hist_key(deployment_id, aid)
+
+    def _is_exploited_at(self, aid: str, read_day: int, cut_seq: int | None) -> bool:
+        adv = self.advisories[aid]
+        exp_day = adv["exploited_day"]
+        if exp_day is None or exp_day > read_day:
+            return False
+        if cut_seq is None:
+            return True
+        eseq = self._adv_meta[aid][1]
+        return eseq is not None and eseq < cut_seq
 
     def weight(self, exposure: dict, day: int) -> int:
-        """Compute an open exposure's risk weight on day per spec section 11."""
+        """Compute an open exposure's risk weight on day per spec section 11 / stage 4."""
+        if self.accepted_on(exposure["deployment_id"], exposure["advisory_id"], day) is not None:
+            return 0
         dep = self.deployments[exposure["deployment_id"]]
         adv = self.advisories[exposure["advisory_id"]]
         exp_mult = 10 if (adv["exploited_day"] is not None and adv["exploited_day"] <= day) else 1
@@ -1341,6 +1932,511 @@ class State:
         if val < self.history_floor or val > self.high_day:
             raise fail(f"as_of must be between {self.history_floor} and {self.high_day}")
         return val
+
+    def _parse_known(self, q: dict, as_of: int | None) -> int | None:
+        if "known" not in q:
+            return None
+        if as_of is None:
+            raise fail("known requires as_of")
+        raw = q["known"]
+        if type(raw) is not str or ASCII_DIGITS_RE.match(raw) is None:
+            raise fail("known must be an integer")
+        val = int(raw)
+        min_known = max(as_of, self.known_floor)
+        if val < min_known or val > self.high_day:
+            raise fail(f"known must be between {min_known} and {self.high_day}")
+        return val
+
+    # --- Timeline reconstruction ---
+
+    def _adv_exposed_ver_and_opened(
+        self,
+        did: str,
+        aid: str,
+        read_day: int,
+        cut_seq: int | None,
+    ) -> tuple[bool, str | None, int | None, int | None]:
+        """Walk (day, seq) moments for (did, aid) up to (read_day, cut_seq).
+
+        Returns (exposed, version, opened_day, severity_at_read_day).
+        """
+        adv = self.advisories[aid]
+        eco = adv["ecosystem"]
+        pk = (eco, adv["package"])
+        events = self._adv_events[aid]
+        scans = self._dep_scans.get(did) or ()
+
+        # Starting state at baseline (if imported from /1, /2, /3) or empty.
+        cur_ver: str | None = None
+        adv_active = False
+        adv_ranges: list[dict] | None = None
+        adv_sev: int | None = None
+        open_day: int | None = None
+        exposed = False
+
+        base_day = self._base_day
+        if base_day is not None and read_day >= base_day:
+            base_dep = _lookup_hist(self._base_dep_history, did, base_day)
+            if base_dep is not None:
+                for peco, ppkg, pver in base_dep[2]:
+                    if (peco, ppkg) == pk:
+                        cur_ver = pver
+                        break
+            base_exp = _lookup_hist(self._base_exp_history, (did, aid), base_day)
+            if base_exp is not None:
+                exposed = True
+                open_day = base_exp[2]
+
+        # Collect post-base moments up to read_day and cut_seq
+        ev_idx = 0
+        ev_len = len(events)
+        sc_idx = 0
+        sc_len = len(scans)
+
+        while ev_idx < ev_len or sc_idx < sc_len:
+            take_ev = False
+            if ev_idx < ev_len and sc_idx < sc_len:
+                ek = (events[ev_idx][0], events[ev_idx][1])
+                sk = (scans[sc_idx][0], scans[sc_idx][1])
+                take_ev = ek < sk
+            elif ev_idx < ev_len:
+                take_ev = True
+
+            if take_ev:
+                eday, eseq, kind, eranges, esev = events[ev_idx]
+                ev_idx += 1
+                if eday > read_day:
+                    ev_idx = ev_len
+                    continue
+                if cut_seq is not None and eseq >= cut_seq:
+                    continue
+                if kind == "pub":
+                    adv_active = True
+                    adv_ranges = eranges
+                    adv_sev = esev
+                elif kind == "amend":
+                    if eranges is not None:
+                        adv_ranges = eranges
+                    if esev is not None:
+                        adv_sev = esev
+                else:  # withdraw
+                    adv_active = False
+                    adv_ranges = None
+                moment_day = eday
+            else:
+                sday, sseq, spkgs = scans[sc_idx]
+                sc_idx += 1
+                if sday > read_day:
+                    sc_idx = sc_len
+                    continue
+                if cut_seq is not None and sseq >= cut_seq:
+                    continue
+                cur_ver = spkgs.get(pk)
+                moment_day = sday
+
+            now_exp = (
+                adv_active
+                and adv_ranges is not None
+                and cur_ver is not None
+                and versions.in_ranges(eco, cur_ver, adv_ranges)
+            )
+            if now_exp and not exposed:
+                exposed = True
+                open_day = moment_day
+            elif not now_exp and exposed:
+                exposed = False
+                open_day = None
+
+        return exposed, cur_ver, open_day, adv_sev
+
+    def _compute_dep_rows_from_timelines(
+        self,
+        did: str,
+        read_day: int,
+        cut_seq: int | None,
+    ) -> dict[str, tuple[str, tuple[str, ...], int, int]]:
+        """Compute {aid: (ver, via_t, opened_day, fix_by)} for deployment did at (read_day, cut_seq) directly from timelines."""
+        if self._base_day is not None and read_day < self._base_day:
+            out: dict[str, tuple[str, tuple[str, ...], int, int]] = {}
+            for aid in self._dep_exp_hist_aids.get(did, ()):
+                snap = _lookup_hist(self._base_exp_history, (did, aid), read_day)
+                if snap is None:
+                    continue
+                ver, via_t, opened, _old_fix = snap
+                adv = self.advisories[aid]
+                _act, _rng, sev = _adv_state_at(self._adv_events[aid], read_day, cut_seq)
+                eff_sev = sev if sev is not None else adv["severity"]
+                out[aid] = (ver, via_t, opened, opened + _fix_window(eff_sev))
+            return out
+
+        dep_pkgs = self._dep_pkgs_at(did, read_day, cut_seq)
+        if not dep_pkgs:
+            return {}
+
+        via_map: dict[PkgKey, list[str]] | None = None
+        out = {}
+        for pk, cur_ver in dep_pkgs.items():
+            eco = pk[0]
+            aids = self._all_advs_by_package.get(pk)
+            if not aids:
+                continue
+            for aid in aids:
+                events = self._adv_events[aid]
+                active, rngs, sev = _adv_state_at(events, read_day, cut_seq)
+                if not active or rngs is None or sev is None:
+                    continue
+                if not versions.in_ranges(eco, cur_ver, rngs):
+                    continue
+                exposed, ver_at, opened, eff_sev = self._adv_exposed_ver_and_opened(did, aid, read_day, cut_seq)
+                if not exposed or ver_at is None or opened is None or eff_sev is None:
+                    continue
+                if via_map is None:
+                    via_map = self._via_for_packages(dep_pkgs)
+                out[aid] = (ver_at, tuple(via_map.get(pk, ())), opened, opened + _fix_window(eff_sev))
+        return out
+
+    def rows_at(self, read_day: int, cut_seq: int | None = None) -> list[dict]:
+        """Return all open exposure rows at end of read_day under cut_seq (None = known now), sorted by (dep_id, adv_id)."""
+        dirty_deps: set[str] | None = None
+        if cut_seq is not None and self._dep_scans:
+            dirty_deps = {did for did in self._dep_scans if self._dep_has_late_scan_after(did, read_day, cut_seq)}
+
+        advisories = self.advisories
+        adv_events = self._adv_events
+        acceptances = self._acceptances
+        has_acc = bool(acceptances)
+        adv_meta = self._adv_meta
+        bisect_right = bisect.bisect_right
+
+        sev_cache: dict[str, int] = {}
+        win_cache: dict[str, int] = {}
+        exp_cache: dict[str, bool] = {}
+        for aid, adv in advisories.items():
+            if cut_seq is None and adv["amended_day"] is None:
+                s = adv["severity"]
+            else:
+                _act, _rng, esev = _adv_state_at(adv_events[aid], read_day, cut_seq)
+                s = esev if esev is not None else adv["severity"]
+            sev_cache[aid] = s
+            win_cache[aid] = _fix_window(s)
+            ed = adv["exploited_day"]
+            if ed is None or ed > read_day:
+                exp_cache[aid] = False
+            elif cut_seq is None:
+                exp_cache[aid] = True
+            else:
+                eseq = adv_meta[aid][1]
+                exp_cache[aid] = eseq is not None and eseq < cut_seq
+
+        rows: list[tuple[tuple[str, str], dict]] = []
+        for k, (days, vals) in self._exp_history.items():
+            did, aid = k
+            if dirty_deps is not None and did in dirty_deps:
+                continue
+            idx = bisect_right(days, read_day) - 1
+            if idx < 0:
+                continue
+            snap = vals[idx]
+            if snap is None:
+                continue
+            ver, via_t, opened, _old_fix = snap
+            adv = advisories[aid]
+            fix_by = opened + win_cache[aid]
+            acc_until = self._accepted_on_cut(did, aid, read_day, cut_seq) if has_acc else None
+            rows.append((
+                k,
+                {
+                    "deployment_id": did,
+                    "advisory_id": aid,
+                    "ecosystem": adv["ecosystem"],
+                    "package": adv["package"],
+                    "version": ver,
+                    "via": list(via_t),
+                    "opened_day": opened,
+                    "fix_by": fix_by,
+                    "exploited": exp_cache[aid],
+                    "overdue": (read_day > fix_by) and (acc_until is None),
+                    "accepted_until": acc_until,
+                },
+            ))
+
+        if dirty_deps:
+            for did in dirty_deps:
+                dep_rows = self._compute_dep_rows_from_timelines(did, read_day, cut_seq)
+                for aid, (ver, via_t, opened, fix_by) in dep_rows.items():
+                    adv = advisories[aid]
+                    acc_until = self._accepted_on_cut(did, aid, read_day, cut_seq) if has_acc else None
+                    rows.append((
+                        (did, aid),
+                        {
+                            "deployment_id": did,
+                            "advisory_id": aid,
+                            "ecosystem": adv["ecosystem"],
+                            "package": adv["package"],
+                            "version": ver,
+                            "via": list(via_t),
+                            "opened_day": opened,
+                            "fix_by": fix_by,
+                            "exploited": exp_cache[aid],
+                            "overdue": (read_day > fix_by) and (acc_until is None),
+                            "accepted_until": acc_until,
+                        },
+                    ))
+
+        rows.sort(key=lambda item: item[0])
+        return [r for _k, r in rows]
+
+    def _rebuild_deployment_from(self, did: str, from_day: int) -> None:
+        """Rebuild _dep_history, _exp_history, and current exposures for deployment did from from_day onward."""
+        dep = self.deployments[did]
+        scans = self._dep_scans.get(did) or ()
+        changes = self._dep_changes.get(did) or ()
+
+        # 1. Rebuild _dep_history[did] from from_day onward.
+        _truncate_hist_before(self._dep_history, did, from_day)
+        prev_dep_snap = _lookup_hist(self._dep_history, did, from_day - 1) if from_day > 0 else None
+        if prev_dep_snap is not None:
+            cur_crit = prev_dep_snap[0]
+            cur_wins = prev_dep_snap[1]
+            cur_pkgs = _pkgs_from_dep_snap(prev_dep_snap)
+            cur_last_scan = prev_dep_snap[3]
+        elif self._base_day is not None and from_day == self._base_day:
+            base_snap = _lookup_hist(self._base_dep_history, did, self._base_day)
+            if base_snap is not None:
+                cur_crit = base_snap[0]
+                cur_wins = base_snap[1]
+                cur_pkgs = _pkgs_from_dep_snap(base_snap)
+                cur_last_scan = base_snap[3]
+            else:
+                cur_crit, cur_wins = self._dep_init[did]
+                cur_pkgs = {}
+                cur_last_scan = None
+        else:
+            cur_crit, cur_wins = self._dep_init[did]
+            cur_pkgs = {}
+            cur_last_scan = None
+
+        dep_events: list[tuple[int, int, str, object]] = []
+        for sday, sseq, spkgs in scans:
+            if sday >= from_day:
+                dep_events.append((sday, sseq, "scan", spkgs))
+        for cday, cseq, ccrit, cwins in changes:
+            if cday >= from_day:
+                dep_events.append((cday, cseq, "change", (ccrit, cwins)))
+        dep_events.sort(key=lambda e: (e[0], e[1]))
+
+        scan_pkg_history: list[tuple[int, int, dict[PkgKey, str]]] = []
+        for eday, eseq, kind, payload in dep_events:
+            if kind == "scan":
+                cur_pkgs = payload  # type: ignore[assignment]
+                if cur_last_scan is None or eday > cur_last_scan:
+                    cur_last_scan = eday
+                scan_pkg_history.append((eday, eseq, cur_pkgs))
+            else:
+                ccrit, cwins = payload  # type: ignore[misc]
+                if ccrit is not None:
+                    cur_crit = ccrit
+                if cwins is not None:
+                    cur_wins = cwins
+            _record_hist(self._dep_history, did, eday, _make_dep_snap_raw(cur_crit, cur_wins, cur_pkgs, cur_last_scan))
+
+        # 2. Gather candidate advisories for did: all ever-recorded plus any matching packages seen at/after from_day.
+        cand_aids: set[str] = set(self._dep_exp_hist_aids.get(did, ()))
+        cand_aids.update(self._dep_exposures.get(did, ()))
+        seen_pks: set[PkgKey] = set(cur_pkgs.keys())
+        for _sday, _sseq, spkgs in scan_pkg_history:
+            seen_pks.update(spkgs.keys())
+        # Also include packages running right before from_day
+        if prev_dep_snap is not None:
+            for peco, ppkg, _pver in prev_dep_snap[2]:
+                seen_pks.add((peco, ppkg))
+        elif self._base_day is not None and from_day == self._base_day:
+            base_snap = _lookup_hist(self._base_dep_history, did, self._base_day)
+            if base_snap is not None:
+                for peco, ppkg, _pver in base_snap[2]:
+                    seen_pks.add((peco, ppkg))
+        for pk in seen_pks:
+            aids = self._all_advs_by_package.get(pk)
+            if aids:
+                cand_aids.update(aids)
+
+        if not cand_aids:
+            return
+
+        # Precompute via_map for each scan moment at/after from_day, and for initial pkgs before from_day.
+        init_pkgs = _pkgs_from_dep_snap(prev_dep_snap)
+        if prev_dep_snap is None and self._base_day is not None and from_day == self._base_day:
+            init_pkgs = _pkgs_from_dep_snap(_lookup_hist(self._base_dep_history, did, self._base_day))
+        via_cache_by_id: dict[int, dict[PkgKey, list[str]]] = {}
+
+        def _get_via(pkgs_obj: dict[PkgKey, str]) -> dict[PkgKey, list[str]]:
+            oid = id(pkgs_obj)
+            vm = via_cache_by_id.get(oid)
+            if vm is None:
+                vm = self._via_for_packages(pkgs_obj)
+                via_cache_by_id[oid] = vm
+            return vm
+
+        # Collect distinct scan moments at/after from_day for fast merge
+        scans_from = [(sday, sseq, spkgs) for sday, sseq, spkgs in scans if sday >= from_day]
+        dep_aids = self._dep_exposures.setdefault(did, set())
+
+        for aid in cand_aids:
+            adv = self.advisories[aid]
+            eco = adv["ecosystem"]
+            pkg = adv["package"]
+            pk = (eco, pkg)
+            key = (did, aid)
+            events = self._adv_events[aid]
+
+            _truncate_hist_before(self._exp_history, key, from_day)
+            prev_exp = _lookup_hist(self._exp_history, key, from_day - 1) if from_day > 0 else None
+
+            # Initial exposure state entering from_day
+            if prev_exp is not None:
+                exposed = True
+                exp_ver: str | None = prev_exp[0]
+                exp_via: tuple[str, ...] = prev_exp[1]
+                open_day: int | None = prev_exp[2]
+            elif self._base_day is not None and from_day == self._base_day:
+                base_exp = _lookup_hist(self._base_exp_history, key, self._base_day)
+                if base_exp is not None:
+                    exposed = True
+                    exp_ver = base_exp[0]
+                    exp_via = base_exp[1]
+                    open_day = base_exp[2]
+                else:
+                    exposed = False
+                    exp_ver = None
+                    exp_via = ()
+                    open_day = None
+            else:
+                exposed = False
+                exp_ver = None
+                exp_via = ()
+                open_day = None
+
+            # Advisory state entering from_day (strictly before from_day)
+            adv_active, adv_ranges, adv_sev = _adv_state_at(events, from_day - 1, None) if from_day > 0 else (False, None, None)
+            if self._base_day is not None and from_day == self._base_day:
+                # Events at (base_day, 0) are already part of the baseline state
+                for eday, eseq, kind, eranges, esev in events:
+                    if eday == from_day and eseq == 0:
+                        if kind == "pub":
+                            adv_active = True
+                            adv_ranges = eranges
+                            adv_sev = esev
+                        elif kind == "amend":
+                            if eranges is not None:
+                                adv_ranges = eranges
+                            if esev is not None:
+                                adv_sev = esev
+                        else:
+                            adv_active = False
+                            adv_ranges = None
+
+            cur_pkgs_dict = init_pkgs
+            cur_ver: str | None = cur_pkgs_dict.get(pk)
+
+            # Merge adv events (>= from_day, skipping baseline (base_day, 0)) and scans (>= from_day)
+            ev_list = [
+                ev for ev in events
+                if ev[0] >= from_day and not (self._base_day is not None and ev[0] == self._base_day and ev[1] == 0)
+            ]
+            ev_i = 0
+            ev_n = len(ev_list)
+            sc_i = 0
+            sc_n = len(scans_from)
+
+            # Track last recorded snapshot on each day so we don't emit duplicate unchanged entries
+            last_rec_is_none = not exposed
+            last_rec_snap: ExpSnap | None = (exp_ver, exp_via, open_day, 0) if (exposed and exp_ver is not None and open_day is not None) else None
+
+            while ev_i < ev_n or sc_i < sc_n:
+                take_ev = False
+                if ev_i < ev_n and sc_i < sc_n:
+                    ek = (ev_list[ev_i][0], ev_list[ev_i][1])
+                    sk = (scans_from[sc_i][0], scans_from[sc_i][1])
+                    take_ev = ek < sk
+                elif ev_i < ev_n:
+                    take_ev = True
+
+                if take_ev:
+                    eday, _eseq, kind, eranges, esev = ev_list[ev_i]
+                    ev_i += 1
+                    if kind == "pub":
+                        adv_active = True
+                        adv_ranges = eranges
+                        adv_sev = esev
+                    elif kind == "amend":
+                        if eranges is not None:
+                            adv_ranges = eranges
+                        if esev is not None:
+                            adv_sev = esev
+                    else:
+                        adv_active = False
+                        adv_ranges = None
+                    moment_day = eday
+                else:
+                    sday, _sseq, spkgs = scans_from[sc_i]
+                    sc_i += 1
+                    cur_pkgs_dict = spkgs
+                    cur_ver = spkgs.get(pk)
+                    moment_day = sday
+
+                now_exp = (
+                    adv_active
+                    and adv_ranges is not None
+                    and cur_ver is not None
+                    and versions.in_ranges(eco, cur_ver, adv_ranges)
+                )
+                if now_exp:
+                    new_via_t = tuple(_get_via(cur_pkgs_dict).get(pk, ()))
+                    if not exposed:
+                        exposed = True
+                        open_day = moment_day
+                    exp_ver = cur_ver
+                    exp_via = new_via_t
+                    assert adv_sev is not None and open_day is not None
+                    snap: ExpSnap = (exp_ver, exp_via, open_day, open_day + _fix_window(adv_sev))
+                    if last_rec_is_none or last_rec_snap != snap:
+                        _record_hist(self._exp_history, key, moment_day, snap)
+                        self._register_exp_hist_key(did, aid)
+                        last_rec_is_none = False
+                        last_rec_snap = snap
+                elif exposed:
+                    exposed = False
+                    exp_ver = None
+                    exp_via = ()
+                    open_day = None
+                    _record_hist(self._exp_history, key, moment_day, None)
+                    self._register_exp_hist_key(did, aid)
+                    last_rec_is_none = True
+                    last_rec_snap = None
+
+            # Clean up tracking if key has no entries at all
+            if key not in self._exp_history:
+                hist_set = self._dep_exp_hist_aids.get(did)
+                if hist_set is not None:
+                    hist_set.discard(aid)
+
+            # Sync current self.exposures[key]
+            if exposed and exp_ver is not None and open_day is not None:
+                cur_fix_by = open_day + _fix_window(adv["severity"])
+                self.exposures[key] = {
+                    "deployment_id": did,
+                    "advisory_id": aid,
+                    "ecosystem": eco,
+                    "package": pkg,
+                    "version": exp_ver,
+                    "via": list(exp_via),
+                    "opened_day": open_day,
+                    "fix_by": cur_fix_by,
+                }
+                dep_aids.add(aid)
+            else:
+                self.exposures.pop(key, None)
+                dep_aids.discard(aid)
 
     # --- Pure Validators (raise ApiError(422, "validation_failed")) ---
 
@@ -1392,9 +2488,46 @@ class State:
         require_int(body["day"], "day", 0)
 
     @staticmethod
-    def validate_exploited(body) -> None:
-        require_dict_keys(body, {"day"}, name="exploited")
+    def validate_amendment(body) -> None:
+        require_dict_keys(
+            body,
+            {"day"},
+            optional={"ranges", "severity"},
+            name="amendment",
+        )
         require_int(body["day"], "day", 0)
+        has_ranges = "ranges" in body
+        has_sev = "severity" in body
+        if not has_ranges and not has_sev:
+            raise fail("amendment must include ranges or severity")
+        if has_ranges:
+            _validate_ranges_shape(body["ranges"])
+        if has_sev:
+            require_int(body["severity"], "severity", 0, 100)
+
+    @staticmethod
+    def validate_withdrawal(body) -> None:
+        require_dict_keys(body, {"day"}, name="withdrawal")
+        require_int(body["day"], "day", 0)
+
+    @staticmethod
+    def validate_exploited(body) -> None:
+        require_dict_keys(body, {"day"}, optional={"since"}, name="exploited")
+        day = require_int(body["day"], "day", 0)
+        if "since" in body:
+            require_int(body["since"], "since", 0, day)
+
+    @staticmethod
+    def validate_acceptance(body) -> None:
+        require_dict_keys(
+            body,
+            {"deployment_id", "advisory_id", "until", "day"},
+            name="acceptance",
+        )
+        require_id(body["deployment_id"], "deployment_id")
+        require_id(body["advisory_id"], "advisory_id")
+        day = require_int(body["day"], "day", 0)
+        require_int(body["until"], "until", day)
 
     @staticmethod
     def validate_scan(body) -> None:
@@ -1477,6 +2610,8 @@ class State:
         if "requires" in body:
             reqs = _validate_requires(body["requires"], eco, pkg)
 
+        self._claim_seq()
+
         if cmap is None:
             cmap = {}
             self._release_canons[pk] = cmap
@@ -1490,7 +2625,6 @@ class State:
 
         if reqs:
             self.requires[(pk, c)] = reqs
-            # If any deployment already runs this (pk, canon), refresh its exposure via lists
             for did, dep in self.deployments.items():
                 running_ver = dep["packages"].get(pk)
                 if running_ver is not None and versions.canon(eco, running_ver) == c:
@@ -1525,6 +2659,8 @@ class State:
         if yset is not None and c in yset:
             raise ApiError(409, "already_yanked", f"{eco} {pkg} {cmap[c]} already yanked")
 
+        self._claim_seq()
+
         if yset is None:
             yset = set()
             self.yanked[pk] = yset
@@ -1539,6 +2675,7 @@ class State:
         frm = body["from"]
         until = body["until"]
         day = body["day"]
+        self._claim_seq()
         self.freezes.setdefault(did, []).append((frm, until))
         return (201, {"freeze": {"deployment_id": did, "from": frm, "until": until, "day": day}})
 
@@ -1552,7 +2689,9 @@ class State:
         pk = (eco, pkg)
         day = body["day"]
         severity = body["severity"]
-        ranges = [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in body["ranges"]]
+        ranges = _copy_ranges(body["ranges"])
+
+        seq = self._claim_seq()
 
         adv = {
             "advisory_id": aid,
@@ -1563,9 +2702,14 @@ class State:
             "likelihood": body["likelihood"],
             "published_day": day,
             "exploited_day": None,
+            "amended_day": None,
+            "withdrawn_day": None,
         }
         self.advisories[aid] = adv
         self.advisories_by_package.setdefault(pk, []).append(aid)
+        self._all_advs_by_package.setdefault(pk, []).append(aid)
+        self._adv_meta[aid] = (seq, None, None)
+        self._adv_events[aid] = [(day, seq, "pub", _copy_ranges(ranges), severity)]
 
         fix_by = day + _fix_window(severity)
         for did, dep in self.deployments.items():
@@ -1586,17 +2730,153 @@ class State:
                 self.exposures[key] = exp
                 self._dep_exposures.setdefault(did, set()).add(aid)
                 _record_hist(self._exp_history, key, day, _make_exp_snap(exp))
+                self._register_exp_hist_key(did, aid)
 
         return (201, {"advisory": _copy_advisory(adv)})
+
+    def apply_amendment(self, advisory_id: str, body: dict) -> tuple[int, dict]:
+        adv = self.advisories.get(advisory_id)
+        if adv is None:
+            raise ApiError(404, "not_found", f"advisory {advisory_id} not found")
+
+        eco = adv["ecosystem"]
+        new_ranges: list[dict] | None = None
+        if "ranges" in body:
+            new_ranges = _validate_ranges(body["ranges"], eco)
+        new_sev: int | None = body.get("severity")
+        if new_ranges is None and new_sev is None:
+            raise fail("amendment must include ranges or severity")
+
+        if adv["withdrawn_day"] is not None:
+            raise ApiError(409, "withdrawn", f"advisory {advisory_id} withdrawn")
+
+        day = body["day"]
+        seq = self._claim_seq()
+
+        if new_ranges is not None:
+            adv["ranges"] = _copy_ranges(new_ranges)
+        if new_sev is not None:
+            adv["severity"] = new_sev
+        adv["amended_day"] = day
+        self._adv_events[advisory_id].append(
+            (day, seq, "amend", _copy_ranges(new_ranges) if new_ranges is not None else None, new_sev)
+        )
+
+        pkg = adv["package"]
+        pk = (eco, pkg)
+        cur_ranges = adv["ranges"]
+        cur_sev = adv["severity"]
+        win = _fix_window(cur_sev)
+
+        for did, dep in self.deployments.items():
+            key = (did, advisory_id)
+            existing = self.exposures.get(key)
+            running_ver = dep["packages"].get(pk)
+            exposed = running_ver is not None and versions.in_ranges(eco, running_ver, cur_ranges)
+            if exposed:
+                if existing is None:
+                    via_map = self.via(did)
+                    exp = {
+                        "deployment_id": did,
+                        "advisory_id": advisory_id,
+                        "ecosystem": eco,
+                        "package": pkg,
+                        "version": running_ver,
+                        "via": via_map.get(pk, []),
+                        "opened_day": day,
+                        "fix_by": day + win,
+                    }
+                    self.exposures[key] = exp
+                    self._dep_exposures.setdefault(did, set()).add(advisory_id)
+                    _record_hist(self._exp_history, key, day, _make_exp_snap(exp))
+                    self._register_exp_hist_key(did, advisory_id)
+                else:
+                    existing["fix_by"] = existing["opened_day"] + win
+            elif existing is not None:
+                del self.exposures[key]
+                dep_aids = self._dep_exposures.get(did)
+                if dep_aids is not None:
+                    dep_aids.discard(advisory_id)
+                _record_hist(self._exp_history, key, day, None)
+                self._register_exp_hist_key(did, advisory_id)
+
+        return (200, {"advisory": _copy_advisory(adv)})
+
+    def apply_withdrawal(self, advisory_id: str, body: dict) -> tuple[int, dict]:
+        adv = self.advisories.get(advisory_id)
+        if adv is None:
+            raise ApiError(404, "not_found", f"advisory {advisory_id} not found")
+        if adv["withdrawn_day"] is not None:
+            raise ApiError(409, "withdrawn", f"advisory {advisory_id} withdrawn")
+
+        day = body["day"]
+        seq = self._claim_seq()
+
+        adv["withdrawn_day"] = day
+        pseq, eseq, _wseq = self._adv_meta[advisory_id]
+        self._adv_meta[advisory_id] = (pseq, eseq, seq)
+        self._adv_events[advisory_id].append((day, seq, "withdraw", None, None))
+
+        pk = (adv["ecosystem"], adv["package"])
+        active_list = self.advisories_by_package.get(pk)
+        if active_list is not None:
+            try:
+                active_list.remove(advisory_id)
+            except ValueError:
+                pass
+
+        to_close = [k for k in self.exposures if k[1] == advisory_id]
+        for key in to_close:
+            did, _aid = key
+            del self.exposures[key]
+            dep_aids = self._dep_exposures.get(did)
+            if dep_aids is not None:
+                dep_aids.discard(advisory_id)
+            _record_hist(self._exp_history, key, day, None)
+            self._register_exp_hist_key(did, advisory_id)
+
+        return (200, {"advisory": _copy_advisory(adv)})
 
     def apply_exploited(self, advisory_id: str, body: dict) -> tuple[int, dict]:
         adv = self.advisories.get(advisory_id)
         if adv is None:
             raise ApiError(404, "not_found", f"advisory {advisory_id} not found")
+        if adv["withdrawn_day"] is not None:
+            raise ApiError(409, "withdrawn", f"advisory {advisory_id} withdrawn")
         if adv["exploited_day"] is not None:
             raise ApiError(409, "already_exploited", f"advisory {advisory_id} already exploited")
-        adv["exploited_day"] = body["day"]
+        eff_since = body["since"] if "since" in body else body["day"]
+        if eff_since < adv["published_day"]:
+            raise ApiError(409, "before_publication", f"since {eff_since} is before publication {adv['published_day']}")
+
+        seq = self._claim_seq()
+        adv["exploited_day"] = eff_since
+        pseq, _eseq, wseq = self._adv_meta[advisory_id]
+        self._adv_meta[advisory_id] = (pseq, seq, wseq)
         return (200, {"advisory": _copy_advisory(adv)})
+
+    def apply_acceptance(self, caller: str, body: dict) -> tuple[int, dict]:
+        did = body["deployment_id"]
+        if not self.deployment_visible(did, caller):
+            raise ApiError(404, "not_found", f"deployment {did} not found")
+        aid = body["advisory_id"]
+        if (did, aid) not in self.exposures:
+            raise ApiError(409, "not_exposed", f"deployment {did} is not exposed to {aid}")
+        day = body["day"]
+        until = body["until"]
+        seq = self._claim_seq()
+        self._acceptances.setdefault((did, aid), []).append((day, until, seq))
+        return (
+            201,
+            {
+                "acceptance": {
+                    "deployment_id": did,
+                    "advisory_id": aid,
+                    "from": day,
+                    "until": until,
+                }
+            },
+        )
 
     def apply_scan(self, deployment_id: str, body: dict) -> tuple[int, dict]:
         dep = self.deployments.get(deployment_id)
@@ -1613,13 +2893,34 @@ class State:
                 raise ApiError(409, "unknown_release", f"unreleased {eco} {pkg} {ver}")
             new_packages[pk] = ver
 
-        old_packages = dep["packages"]
         day = body["day"]
+        seq = self._claim_seq()
+
+        scans = self._dep_scans.setdefault(deployment_id, [])
+        skeys = self._dep_scan_keys.setdefault(deployment_id, [])
+        new_key = (day, seq)
+        ins_idx = bisect.bisect_left(skeys, new_key)
+        is_latest_for_dep = ins_idx == len(scans)
+        scans.insert(ins_idx, (day, seq, new_packages))
+        skeys.insert(ins_idx, new_key)
+
+        if not is_latest_for_dep or day < self.high_day:
+            # Late scan (either before another scan of this deployment, or dated
+            # before high_day where advisories/changes may already exist later).
+            if is_latest_for_dep:
+                dep["packages"] = new_packages
+                if dep["last_scan_day"] is None or day > dep["last_scan_day"]:
+                    dep["last_scan_day"] = day
+            self._rebuild_deployment_from(deployment_id, day)
+            return (200, {"deployment": _format_deployment(dep)})
+
+        old_packages = dep["packages"]
         dep["packages"] = new_packages
-        dep["last_scan_day"] = day
+        if dep["last_scan_day"] is None or day > dep["last_scan_day"]:
+            dep["last_scan_day"] = day
         _record_hist(self._dep_history, deployment_id, day, _make_dep_snap(dep))
 
-        via_map = self.via(deployment_id)
+        via_map = self._via_for_packages(new_packages)
         dep_aids = self._dep_exposures.setdefault(deployment_id, set())
 
         touched = set(old_packages.keys()) | set(new_packages.keys())
@@ -1648,20 +2949,21 @@ class State:
                         self.exposures[key] = exp
                         dep_aids.add(aid)
                         _record_hist(self._exp_history, key, day, _make_exp_snap(exp))
+                        self._register_exp_hist_key(deployment_id, aid)
                         updated_keys.add(key)
-                    else:
-                        if existing["version"] != new_ver or existing["via"] != new_via:
-                            existing["version"] = new_ver
-                            existing["via"] = list(new_via)
-                            _record_hist(self._exp_history, key, day, _make_exp_snap(existing))
-                            updated_keys.add(key)
+                    elif existing["version"] != new_ver or existing["via"] != new_via:
+                        existing["version"] = new_ver
+                        existing["via"] = list(new_via)
+                        _record_hist(self._exp_history, key, day, _make_exp_snap(existing))
+                        self._register_exp_hist_key(deployment_id, aid)
+                        updated_keys.add(key)
                 elif existing is not None:
                     del self.exposures[key]
                     dep_aids.discard(aid)
                     _record_hist(self._exp_history, key, day, None)
+                    self._register_exp_hist_key(deployment_id, aid)
                     updated_keys.add(key)
 
-        # Also refresh via on any other open exposure of this deployment whose upstream graph changed
         for aid in list(dep_aids):
             key = (deployment_id, aid)
             if key in updated_keys:
@@ -1671,6 +2973,7 @@ class State:
             if exp["via"] != new_via:
                 exp["via"] = list(new_via)
                 _record_hist(self._exp_history, key, day, _make_exp_snap(exp))
+                self._register_exp_hist_key(deployment_id, aid)
 
         return (200, {"deployment": _format_deployment(dep)})
 
@@ -1678,11 +2981,19 @@ class State:
         dep = self.deployments.get(deployment_id)
         if dep is None:
             raise ApiError(404, "not_found", f"deployment {deployment_id} not found")
+        day = body["day"]
+        seq = self._claim_seq()
+        ccrit: int | None = None
+        cwins: tuple[int, ...] | None = None
         if "criticality" in body:
-            dep["criticality"] = body["criticality"]
+            ccrit = body["criticality"]
+            dep["criticality"] = ccrit
         if "windows" in body:
-            dep["windows"] = sorted(body["windows"])
-        _record_hist(self._dep_history, deployment_id, body["day"], _make_dep_snap(dep))
+            wins_sorted = sorted(body["windows"])
+            dep["windows"] = wins_sorted
+            cwins = tuple(wins_sorted)
+        self._dep_changes.setdefault(deployment_id, []).append((day, seq, ccrit, cwins))
+        _record_hist(self._dep_history, deployment_id, day, _make_dep_snap(dep))
         return (200, {"deployment": _format_deployment(dep)})
 
     def apply_token(self, body: dict) -> tuple[int, dict]:
@@ -1695,6 +3006,7 @@ class State:
                 raise ApiError(404, "not_found", f"team {tid} not found")
             if new_token in self.used_tokens:
                 raise ApiError(409, "token_taken", "token already used")
+            self._claim_seq()
             old_token = self.team_tokens[tid]
             self.token_to_caller.pop(old_token, None)
             self.team_tokens[tid] = new_token
@@ -1705,6 +3017,7 @@ class State:
         role = body["role"]
         if new_token in self.used_tokens:
             raise ApiError(409, "token_taken", "token already used")
+        self._claim_seq()
         if role == "feed":
             old_token = self.feed_token
             self.feed_token = new_token
@@ -1726,6 +3039,7 @@ class State:
         from app import planner
 
         upgrades = planner.make_plan(self, day, slots)
+        self._claim_seq()
         plan = {
             "day": day,
             "slots": slots,
@@ -1796,6 +3110,7 @@ class State:
             after_key = (parts[0], parts[1])
 
         as_of = self._parse_as_of(q)
+        known = self._parse_known(q, as_of)
 
         eco_filter: str | None = None
         if "ecosystem" in q:
@@ -1811,7 +3126,7 @@ class State:
         if type(caller) is str and caller.startswith("team:"):
             team_filter = caller[5:]
 
-        if as_of is None or as_of == self.high_day:
+        if (as_of is None or as_of == self.high_day) and (known is None or known == self.high_day):
             day = self.high_day
             keys = []
             for k, exp in self.exposures.items():
@@ -1834,6 +3149,7 @@ class State:
             for k in page_keys:
                 exp = self.exposures[k]
                 adv = self.advisories[exp["advisory_id"]]
+                acc_until = self.accepted_on(exp["deployment_id"], exp["advisory_id"], day)
                 exposures.append(
                     {
                         "deployment_id": exp["deployment_id"],
@@ -1845,39 +3161,92 @@ class State:
                         "opened_day": exp["opened_day"],
                         "fix_by": exp["fix_by"],
                         "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= day,
-                        "overdue": day > exp["fix_by"],
+                        "overdue": (day > exp["fix_by"]) and (acc_until is None),
+                        "accepted_until": acc_until,
                     }
                 )
             return {"exposures": exposures, "has_more": has_more}
 
-        # Historical read at end of day `as_of`
-        matched: list[tuple[tuple[str, str], ExpSnap]] = []
-        for k, (days, vals) in self._exp_history.items():
-            did, aid = k
-            if dep_filter is not None and did != dep_filter:
-                continue
-            if team_filter is not None and self.deployments[did]["team_id"] != team_filter:
-                continue
-            if after_key is not None and k <= after_key:
-                continue
-            adv = self.advisories[aid]
-            if eco_filter is not None and adv["ecosystem"] != eco_filter:
-                continue
-            idx = bisect.bisect_right(days, as_of) - 1
-            if idx < 0:
-                continue
-            snap = vals[idx]
-            if snap is None:
-                continue
-            matched.append((k, snap))
+        read_day = as_of if as_of is not None else self.high_day
+        cut_seq = self._cut_for_known(known)
+        dirty_deps: set[str] | None = None
+        if cut_seq is not None and self._dep_scans:
+            dirty_deps = {did for did in self._dep_scans if self._dep_has_late_scan_after(did, read_day, cut_seq)}
 
-        matched.sort(key=lambda item: item[0])
-        has_more = len(matched) > limit
-        page = matched[:limit]
+        advisories = self.advisories
+        deployments = self.deployments
+        has_acc = bool(self._acceptances)
+        bisect_right = bisect.bisect_right
+
+        matched_keys: list[tuple[str, str]] = []
+        dirty_rows_by_key: dict[tuple[str, str], tuple[str, tuple[str, ...], int]] | None = None
+        no_filter = dep_filter is None and team_filter is None and after_key is None and eco_filter is None
+        if no_filter and not dirty_deps:
+            for k, (days, vals) in self._exp_history.items():
+                idx = bisect_right(days, read_day) - 1
+                if idx >= 0 and vals[idx] is not None:
+                    matched_keys.append(k)
+        else:
+            for k, (days, vals) in self._exp_history.items():
+                did, aid = k
+                if dirty_deps is not None and did in dirty_deps:
+                    continue
+                if dep_filter is not None and did != dep_filter:
+                    continue
+                if team_filter is not None and deployments[did]["team_id"] != team_filter:
+                    continue
+                if after_key is not None and k <= after_key:
+                    continue
+                if eco_filter is not None and advisories[aid]["ecosystem"] != eco_filter:
+                    continue
+                idx = bisect_right(days, read_day) - 1
+                if idx >= 0 and vals[idx] is not None:
+                    matched_keys.append(k)
+
+        if dirty_deps:
+            dirty_rows_by_key = {}
+            for did in dirty_deps:
+                if dep_filter is not None and did != dep_filter:
+                    continue
+                if team_filter is not None and deployments[did]["team_id"] != team_filter:
+                    continue
+                dep_rows = self._compute_dep_rows_from_timelines(did, read_day, cut_seq)
+                for aid, (ver, via_t, opened, _fix_by) in dep_rows.items():
+                    k = (did, aid)
+                    if after_key is not None and k <= after_key:
+                        continue
+                    if eco_filter is not None and advisories[aid]["ecosystem"] != eco_filter:
+                        continue
+                    dirty_rows_by_key[k] = (ver, via_t, opened)
+                    matched_keys.append(k)
+
+        matched_keys.sort()
+        has_more = len(matched_keys) > limit
+        page_keys = matched_keys[:limit]
 
         exposures = []
-        for (did, aid), (ver, via_t, opened, fix_by) in page:
-            adv = self.advisories[aid]
+        sev_cache: dict[str, int] = {}
+        exp_history = self._exp_history
+        for k in page_keys:
+            did, aid = k
+            if dirty_rows_by_key is not None and k in dirty_rows_by_key:
+                ver, via_t, opened = dirty_rows_by_key[k]
+            else:
+                days, vals = exp_history[k]
+                snap = vals[bisect_right(days, read_day) - 1]
+                assert snap is not None
+                ver, via_t, opened, _old_fix = snap
+            adv = advisories[aid]
+            sev = sev_cache.get(aid)
+            if sev is None:
+                if cut_seq is None and adv["amended_day"] is None:
+                    sev = adv["severity"]
+                else:
+                    _act, _rng, esev = _adv_state_at(self._adv_events[aid], read_day, cut_seq)
+                    sev = esev if esev is not None else adv["severity"]
+                sev_cache[aid] = sev
+            fix_by = opened + _fix_window(sev)
+            acc_until = self._accepted_on_cut(did, aid, read_day, cut_seq) if has_acc else None
             exposures.append(
                 {
                     "deployment_id": did,
@@ -1888,8 +3257,9 @@ class State:
                     "via": list(via_t),
                     "opened_day": opened,
                     "fix_by": fix_by,
-                    "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= as_of,
-                    "overdue": as_of > fix_by,
+                    "exploited": self._is_exploited_at(aid, read_day, cut_seq),
+                    "overdue": (read_day > fix_by) and (acc_until is None),
+                    "accepted_until": acc_until,
                 }
             )
         return {"exposures": exposures, "has_more": has_more}
@@ -1897,19 +3267,27 @@ class State:
     def summary(self, query: dict[str, str] | None = None) -> dict:
         q = query or {}
         as_of = self._parse_as_of(q)
-        if as_of is None or as_of == self.high_day:
+        known = self._parse_known(q, as_of)
+
+        if (as_of is None or as_of == self.high_day) and (known is None or known == self.high_day):
             day = self.high_day
             open_exposures = len(self.exposures)
             overdue = 0
             exploited_open = 0
             risk = 0
+            has_acc = bool(self._acceptances)
             for exp in self.exposures.values():
-                if day > exp["fix_by"]:
+                acc_until = self.accepted_on(exp["deployment_id"], exp["advisory_id"], day) if has_acc else None
+                is_over = (day > exp["fix_by"]) and (acc_until is None)
+                if is_over:
                     overdue += 1
                 adv = self.advisories[exp["advisory_id"]]
-                if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
+                is_exp = adv["exploited_day"] is not None and adv["exploited_day"] <= day
+                if is_exp:
                     exploited_open += 1
-                risk += self.weight(exp, day)
+                if acc_until is None:
+                    dep = self.deployments[exp["deployment_id"]]
+                    risk += dep["criticality"] * adv["severity"] * (10 if is_exp else 1) * (5 if is_over else 1)
             return {
                 "day": day,
                 "open_exposures": open_exposures,
@@ -1918,36 +3296,84 @@ class State:
                 "risk": risk,
             }
 
-        # Historical summary at end of day `as_of`
-        crit_at: dict[str, int] = {}
-        for did, dep in self.deployments.items():
-            snap = _lookup_hist(self._dep_history, did, as_of)
-            crit_at[did] = snap[0] if snap is not None else dep["criticality"]
+        read_day = as_of if as_of is not None else self.high_day
+        cut_seq = self._cut_for_known(known)
+        dirty_deps: set[str] | None = None
+        if cut_seq is not None and self._dep_scans:
+            dirty_deps = {did for did in self._dep_scans if self._dep_has_late_scan_after(did, read_day, cut_seq)}
+
+        advisories = self.advisories
+        adv_events = self._adv_events
+        adv_meta = self._adv_meta
+        has_acc = bool(self._acceptances)
+        bisect_right = bisect.bisect_right
+
+        crit_at: dict[str, int] = {
+            did: self._dep_crit_at(did, read_day, cut_seq)
+            for did in self.deployments
+        }
+        sev_at: dict[str, int] = {}
+        win_at: dict[str, int] = {}
+        exp_at: dict[str, bool] = {}
+        for aid, adv in advisories.items():
+            if cut_seq is None and adv["amended_day"] is None:
+                s = adv["severity"]
+            else:
+                _act, _rng, esev = _adv_state_at(adv_events[aid], read_day, cut_seq)
+                s = esev if esev is not None else adv["severity"]
+            sev_at[aid] = s
+            win_at[aid] = _fix_window(s)
+            ed = adv["exploited_day"]
+            if ed is None or ed > read_day:
+                exp_at[aid] = False
+            elif cut_seq is None:
+                exp_at[aid] = True
+            else:
+                eseq = adv_meta[aid][1]
+                exp_at[aid] = eseq is not None and eseq < cut_seq
 
         open_exposures = 0
         overdue = 0
         exploited_open = 0
         risk = 0
         for (did, aid), (days, vals) in self._exp_history.items():
-            idx = bisect.bisect_right(days, as_of) - 1
+            if dirty_deps is not None and did in dirty_deps:
+                continue
+            idx = bisect_right(days, read_day) - 1
             if idx < 0:
                 continue
             snap = vals[idx]
             if snap is None:
                 continue
-            _ver, _via_t, _opened, fix_by = snap
             open_exposures += 1
-            adv = self.advisories[aid]
-            is_exp = adv["exploited_day"] is not None and adv["exploited_day"] <= as_of
-            is_over = as_of > fix_by
+            acc_until = self._accepted_on_cut(did, aid, read_day, cut_seq) if has_acc else None
+            is_exp = exp_at[aid]
+            is_over = (read_day > snap[2] + win_at[aid]) and (acc_until is None)
             if is_over:
                 overdue += 1
             if is_exp:
                 exploited_open += 1
-            risk += crit_at[did] * adv["severity"] * (10 if is_exp else 1) * (5 if is_over else 1)
+            if acc_until is None:
+                risk += crit_at[did] * sev_at[aid] * (10 if is_exp else 1) * (5 if is_over else 1)
+
+        if dirty_deps:
+            for did in dirty_deps:
+                crit = crit_at[did]
+                dep_rows = self._compute_dep_rows_from_timelines(did, read_day, cut_seq)
+                for aid, (_ver, _via_t, _opened, fix_by) in dep_rows.items():
+                    open_exposures += 1
+                    acc_until = self._accepted_on_cut(did, aid, read_day, cut_seq) if has_acc else None
+                    is_exp = exp_at[aid]
+                    is_over = (read_day > fix_by) and (acc_until is None)
+                    if is_over:
+                        overdue += 1
+                    if is_exp:
+                        exploited_open += 1
+                    if acc_until is None:
+                        risk += crit * sev_at[aid] * (10 if is_exp else 1) * (5 if is_over else 1)
 
         return {
-            "day": as_of,
+            "day": read_day,
             "open_exposures": open_exposures,
             "overdue": overdue,
             "exploited_open": exploited_open,
@@ -1959,7 +3385,10 @@ validate_release = State.validate_release
 validate_yank = State.validate_yank
 validate_freeze = State.validate_freeze
 validate_advisory = State.validate_advisory
+validate_amendment = State.validate_amendment
+validate_withdrawal = State.validate_withdrawal
 validate_exploited = State.validate_exploited
+validate_acceptance = State.validate_acceptance
 validate_scan = State.validate_scan
 validate_change = State.validate_change
 validate_token = State.validate_token
