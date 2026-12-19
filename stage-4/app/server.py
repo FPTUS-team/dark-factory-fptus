@@ -16,7 +16,8 @@ from app.domain import State
 from app.errors import ApiError
 
 ID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,64}\Z")
-EXPORT_FORMAT = "exposure-export/3"
+EXPORT_FORMAT = "exposure-export/4"
+STAGE3_EXPORT_FORMAT = "exposure-export/3"
 STAGE2_EXPORT_FORMAT = "exposure-export/2"
 STAGE1_EXPORT_FORMAT = "exposure-export/1"
 EXPORT_HMAC_SECRET = b"exposure-stage1-export-hmac-secret-v1"
@@ -119,12 +120,15 @@ _AUTH_ROUTES = {
     "releases": RouteSpec("releases", frozenset({"feed"}), keyed=True),
     "yanks": RouteSpec("yanks", frozenset({"feed"}), keyed=True),
     "advisories": RouteSpec("advisories", frozenset({"feed"}), keyed=True),
+    "advisory_amendments": RouteSpec("advisory_amendments", frozenset({"feed"}), id_kind="advisory", keyed=True),
+    "advisory_withdrawal": RouteSpec("advisory_withdrawal", frozenset({"feed"}), id_kind="advisory", keyed=True),
     "advisory_exploited": RouteSpec("advisory_exploited", frozenset({"feed"}), id_kind="advisory", keyed=True),
     "advisory_get": RouteSpec("advisory_get", frozenset({"ops"}), id_kind="advisory"),
     "deployment_scans": RouteSpec("deployment_scans", frozenset({"scanner"}), id_kind="deployment", keyed=True),
     "deployment_get": RouteSpec("deployment_get", frozenset({"team", "ops"}), id_kind="deployment"),
     "deployment_changes": RouteSpec("deployment_changes", frozenset({"ops"}), id_kind="deployment", keyed=True),
     "freezes": RouteSpec("freezes", frozenset({"team", "ops"}), keyed=True),
+    "acceptances": RouteSpec("acceptances", frozenset({"team", "ops"}), keyed=True),
     "exposures": RouteSpec("exposures", frozenset({"team", "ops"})),
     "plans": RouteSpec("plans", frozenset({"ops"}), keyed=True),
     "summary": RouteSpec("summary", frozenset({"ops"})),
@@ -154,6 +158,8 @@ def _match_route(method: str, path: str) -> tuple[str, str | None] | None:
             return ("advisories", None)
         if method == "POST" and seg == "freezes":
             return ("freezes", None)
+        if method == "POST" and seg == "acceptances":
+            return ("acceptances", None)
         if method == "GET" and seg == "exposures":
             return ("exposures", None)
         if method == "POST" and seg == "plans":
@@ -173,6 +179,10 @@ def _match_route(method: str, path: str) -> tuple[str, str | None] | None:
         action = parts[3]
         if parts[2]:
             raw_id = urllib.parse.unquote(parts[2])
+            if method == "POST" and kind == "advisories" and action == "amendments":
+                return ("advisory_amendments", raw_id)
+            if method == "POST" and kind == "advisories" and action == "withdrawal":
+                return ("advisory_withdrawal", raw_id)
             if method == "POST" and kind == "advisories" and action == "exploited":
                 return ("advisory_exploited", raw_id)
             if method == "POST" and kind == "deployments" and action == "scans":
@@ -191,6 +201,10 @@ def _validate_keyed_body(route_name: str, state: State, body: dict) -> None:
         state.validate_yank(body)
     elif route_name == "advisories":
         state.validate_advisory(body)
+    elif route_name == "advisory_amendments":
+        state.validate_amendment(body)
+    elif route_name == "advisory_withdrawal":
+        state.validate_withdrawal(body)
     elif route_name == "advisory_exploited":
         state.validate_exploited(body)
     elif route_name == "deployment_scans":
@@ -199,6 +213,8 @@ def _validate_keyed_body(route_name: str, state: State, body: dict) -> None:
         state.validate_change(body)
     elif route_name == "freezes":
         state.validate_freeze(body)
+    elif route_name == "acceptances":
+        state.validate_acceptance(body)
     elif route_name == "plans":
         state.validate_plan(body)
     else:
@@ -216,6 +232,10 @@ def _apply_keyed(
         return state.apply_yank(body)
     if route_name == "advisories":
         return state.apply_advisory(body)
+    if route_name == "advisory_amendments":
+        return state.apply_amendment(path_id, body)
+    if route_name == "advisory_withdrawal":
+        return state.apply_withdrawal(path_id, body)
     if route_name == "advisory_exploited":
         return state.apply_exploited(path_id, body)
     if route_name == "deployment_scans":
@@ -224,6 +244,8 @@ def _apply_keyed(
         return state.apply_change(path_id, body)
     if route_name == "freezes":
         return state.apply_freeze(caller, body)
+    if route_name == "acceptances":
+        return state.apply_acceptance(caller, body)
     if route_name == "plans":
         return state.apply_plan(body)
     raise RuntimeError(f"Unknown keyed route: {route_name}")
@@ -232,14 +254,21 @@ def _apply_keyed(
 def _execute_keyed_step_fg(
     route_name: str, state: State, path_id: str | None, body: dict, caller: str | None = None
 ) -> tuple[int, dict]:
-    if body["day"] < state.high_day:
+    if route_name == "deployment_scans":
+        scan_floor = getattr(state, "scan_floor", 0)
+        if body["day"] < state.high_day - 14 or body["day"] < scan_floor:
+            return 409, {"error": {"code": "stale_time", "message": "stale_time"}}
+    elif body["day"] < state.high_day:
         return 409, {"error": {"code": "stale_time", "message": "stale_time"}}
     try:
         status, resp = _apply_keyed(route_name, state, path_id, body, caller=caller)
     except ApiError as exc:
         return exc.status, {"error": {"code": exc.code, "message": exc.message}}
     if status in (200, 201):
-        if body["day"] > state.high_day:
+        note_accepted = getattr(state, "note_accepted", None)
+        if note_accepted is not None:
+            note_accepted(body["day"])
+        elif body["day"] > state.high_day:
             state.high_day = body["day"]
     return status, resp
 
@@ -457,7 +486,7 @@ class ExposureApp:
             doc = _parse_json_object(raw_body)
             if set(doc.keys()) != _EXPORT_DOC_KEYS:
                 raise ApiError(422, "validation_failed", "invalid export document shape")
-            if doc["format"] not in (EXPORT_FORMAT, STAGE2_EXPORT_FORMAT, STAGE1_EXPORT_FORMAT) or not isinstance(doc["state"], dict) or not isinstance(doc["keys"], list):
+            if doc["format"] not in (EXPORT_FORMAT, STAGE3_EXPORT_FORMAT, STAGE2_EXPORT_FORMAT, STAGE1_EXPORT_FORMAT) or not isinstance(doc["state"], dict) or not isinstance(doc["keys"], list):
                 raise ApiError(422, "validation_failed", "invalid export document fields")
             if not isinstance(doc["mac"], str):
                 raise ApiError(422, "validation_failed", "invalid export mac")
@@ -479,6 +508,8 @@ class ExposureApp:
                     new_state = State.from_stage1_dict(doc["state"])
                 elif doc["format"] == STAGE2_EXPORT_FORMAT:
                     new_state = State.from_stage2_dict(doc["state"])
+                elif doc["format"] == STAGE3_EXPORT_FORMAT:
+                    new_state = State.from_stage3_dict(doc["state"])
                 else:
                     new_state = State.from_dict(doc["state"])
             except (ApiError, KeyError, TypeError, ValueError) as exc:

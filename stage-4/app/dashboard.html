@@ -360,6 +360,7 @@
                 <th>Package</th>
                 <th>Version</th>
                 <th>Due</th>
+                <th>Accepted until</th>
                 <th>State</th>
               </tr>
             </thead>
@@ -508,6 +509,14 @@
           tdDue.setAttribute("data-testid", "exposure-" + rowId + "-due");
           tdDue.textContent = String(exp.fix_by);
 
+          var tdAccepted = document.createElement("td");
+          tdAccepted.className = "mono";
+          tdAccepted.setAttribute("data-testid", "exposure-" + rowId + "-accepted");
+          tdAccepted.textContent =
+            exp.accepted_until !== null && exp.accepted_until !== undefined
+              ? String(exp.accepted_until)
+              : "-";
+
           var stateText = exp.exploited ? "exploited" : (exp.overdue ? "overdue" : "open");
           var tdState = document.createElement("td");
           var badge = document.createElement("span");
@@ -521,6 +530,7 @@
           tr.appendChild(tdPkg);
           tr.appendChild(tdVer);
           tr.appendChild(tdDue);
+          tr.appendChild(tdAccepted);
           tr.appendChild(tdState);
           frag.appendChild(tr);
         }

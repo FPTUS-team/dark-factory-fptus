@@ -652,7 +652,7 @@ class TestServerBehavior(ServerTestBase):
 
         st_exp, _, exported, _ = self.request("GET", "/_test/export")
         self.assertEqual(st_exp, 200)
-        self.assertEqual(exported["format"], "exposure-export/3")
+        self.assertEqual(exported["format"], "exposure-export/4")
         self.assertIn("mac", exported)
 
         # Reset to empty-ish different tokens
@@ -935,10 +935,10 @@ class TestServerBehavior(ServerTestBase):
             self.assertEqual(body_rep, s1_key_entry["response"])
             self.assertNotIn("ecosystem", body_rep["release"])
 
-            # Re-exporting from stage-3 produces exposure-export/3
-            st_exp, _, exp3, _ = self.request("GET", "/_test/export")
+            # Re-exporting from stage-4 produces exposure-export/4
+            st_exp, _, exp4, _ = self.request("GET", "/_test/export")
             self.assertEqual(st_exp, 200)
-            self.assertEqual(exp3["format"], "exposure-export/3")
+            self.assertEqual(exp4["format"], "exposure-export/4")
 
     def test_stage1_export_import_end_to_end(self):
         stage1_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "stage-1"))
@@ -1085,10 +1085,10 @@ class TestServerBehavior(ServerTestBase):
             self.assertEqual(rel_rep, s2_result["release_resp"])
             self.assertNotIn("requires", rel_rep["release"])
 
-            # Re-exporting produces exposure-export/3
-            st_e3, _, exp3, _ = self.request("GET", "/_test/export")
-            self.assertEqual(st_e3, 200)
-            self.assertEqual(exp3["format"], "exposure-export/3")
+            # Re-exporting produces exposure-export/4
+            st_e4, _, exp4, _ = self.request("GET", "/_test/export")
+            self.assertEqual(st_e4, 200)
+            self.assertEqual(exp4["format"], "exposure-export/4")
 
     @unittest.skipUnless(hasattr(srv.State, "from_stage2_dict"), "waiting for Stage 3 domain.py")
     def test_as_of_routes_and_journal_replay(self):
@@ -1192,6 +1192,439 @@ class TestServerBehavior(ServerTestBase):
         self.start_server()
         after = snapshot_as_of()
         self.assertEqual(after, before)
+
+    def test_stage4_routes_roles_check_order_and_idempotency(self):
+        self.assertEqual(self.reset()[0], 204)
+        self.assertEqual(
+            self.request(
+                "POST", "/advisories",
+                body={
+                    "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
+                    "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+                    "severity": 50, "likelihood": 100, "day": 1,
+                },
+                token="tok-feed", idem_key="s4-adv-1",
+            )[0],
+            201,
+        )
+
+        # Temporary domain hooks if builder-2's stage-4 domain has not landed yet.
+        patches = []
+        calls = []
+        if not hasattr(srv.State, "validate_amendment"):
+            def _val_amend(self, body):
+                if type(body.get("day")) is not int or body["day"] < 0:
+                    raise ApiError(422, "validation_failed", "bad day")
+                if "ranges" not in body and "severity" not in body:
+                    raise ApiError(422, "validation_failed", "missing amendment field")
+            def _app_amend(self, advisory_id, body):
+                calls.append(("amend", advisory_id, body))
+                adv = copy.deepcopy(self.advisories[advisory_id])
+                if adv.get("withdrawn_day") is not None:
+                    raise ApiError(409, "withdrawn", "withdrawn")
+                if "ranges" in body:
+                    adv["ranges"] = copy.deepcopy(body["ranges"])
+                if "severity" in body:
+                    adv["severity"] = body["severity"]
+                adv["amended_day"] = body["day"]
+                adv["withdrawn_day"] = None
+                self.advisories[advisory_id] = adv
+                return 200, {"advisory": copy.deepcopy(adv)}
+            patches.append(patch.object(srv.State, "validate_amendment", _val_amend, create=True))
+            patches.append(patch.object(srv.State, "apply_amendment", _app_amend, create=True))
+        if not hasattr(srv.State, "validate_withdrawal"):
+            def _val_wd(self, body):
+                if set(body.keys()) != {"day"} or type(body["day"]) is not int or body["day"] < 0:
+                    raise ApiError(422, "validation_failed", "bad day")
+            def _app_wd(self, advisory_id, body):
+                calls.append(("withdraw", advisory_id, body))
+                adv = copy.deepcopy(self.advisories[advisory_id])
+                if adv.get("withdrawn_day") is not None:
+                    raise ApiError(409, "withdrawn", "withdrawn")
+                adv["withdrawn_day"] = body["day"]
+                self.advisories[advisory_id] = adv
+                return 200, {"advisory": copy.deepcopy(adv)}
+            patches.append(patch.object(srv.State, "validate_withdrawal", _val_wd, create=True))
+            patches.append(patch.object(srv.State, "apply_withdrawal", _app_wd, create=True))
+        if not hasattr(srv.State, "validate_acceptance"):
+            def _val_acc(self, body):
+                if set(body.keys()) != {"deployment_id", "advisory_id", "until", "day"}:
+                    raise ApiError(422, "validation_failed", "bad fields")
+                if type(body["day"]) is not int or type(body["until"]) is not int or body["until"] < body["day"]:
+                    raise ApiError(422, "validation_failed", "bad range")
+            def _app_acc(self, caller, body):
+                calls.append(("accept", caller, body))
+                if not self.deployment_visible(body["deployment_id"], caller):
+                    raise ApiError(404, "not_found", "not found")
+                if not self.advisory_exists(body["advisory_id"]):
+                    raise ApiError(409, "not_exposed", "not exposed")
+                return 201, {
+                    "acceptance": {
+                        "deployment_id": body["deployment_id"],
+                        "advisory_id": body["advisory_id"],
+                        "from": body["day"],
+                        "until": body["until"],
+                    }
+                }
+            patches.append(patch.object(srv.State, "validate_acceptance", _val_acc, create=True))
+            patches.append(patch.object(srv.State, "apply_acceptance", _app_acc, create=True))
+
+        for p in patches:
+            p.start()
+        try:
+            # 401 before 403/404/422
+            for path in ("/advisories/MISSING/amendments", "/advisories/MISSING/withdrawal", "/acceptances"):
+                self.assertEqual(self.request("POST", path, body={})[0], 401)
+
+            # 403 roles
+            for path in ("/advisories/A1/amendments", "/advisories/A1/withdrawal"):
+                for tok in ("tok-ops", "tok-scan", "tok-t1"):
+                    self.assertEqual(self.request("POST", path, body={"day": 2}, token=tok, idem_key="r")[0], 403)
+            for tok in ("tok-feed", "tok-scan"):
+                self.assertEqual(
+                    self.request("POST", "/acceptances", body={}, token=tok, idem_key="r")[0],
+                    403,
+                )
+
+            # 404 before 422 on advisory path id
+            for path in ("/advisories/NO_SUCH/amendments", "/advisories/NO_SUCH/withdrawal"):
+                self.assertEqual(
+                    self.request("POST", path, body={}, token="tok-feed", idem_key="m")[0],
+                    404,
+                )
+
+            # Amendment validation, idempotency replay & conflict
+            self.assertEqual(
+                self.request("POST", "/advisories/A1/amendments", body={"day": 2}, token="tok-feed", idem_key="am-bad")[0],
+                422,
+            )
+            amend_body = {"day": 2, "severity": 85}
+            self.assertEqual(
+                self.request("POST", "/advisories/A1/amendments", body=amend_body, token="tok-feed")[0],
+                422,  # missing Idempotency-Key
+            )
+            st1, _, b1, raw1 = self.request(
+                "POST", "/advisories/A1/amendments", body=amend_body, token="tok-feed", idem_key="am-1"
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(b1["advisory"]["severity"], 85)
+            st2, _, b2, raw2 = self.request(
+                "POST", "/advisories/A1/amendments", body=amend_body, token="tok-feed", idem_key="am-1"
+            )
+            self.assertEqual(st2, 200)
+            self.assertEqual(raw2, raw1)
+            self.assertEqual(
+                self.request(
+                    "POST", "/advisories/A1/amendments",
+                    body={"day": 2, "severity": 90}, token="tok-feed", idem_key="am-1",
+                )[0],
+                409,
+            )
+
+            # Acceptance (when domain is real, create a real exposure first)
+            if hasattr(srv.State, "note_accepted"):
+                self.assertEqual(
+                    self.request(
+                        "POST", "/releases",
+                        body={"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 2},
+                        token="tok-feed", idem_key="acc-r1",
+                    )[0],
+                    201,
+                )
+                self.assertEqual(
+                    self.request(
+                        "POST", "/deployments/d1/scans",
+                        body={"day": 2, "packages": [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}]},
+                        token="tok-scan", idem_key="acc-s1",
+                    )[0],
+                    200,
+                )
+            # Other team's deployment -> 404
+            self.assertEqual(
+                self.request(
+                    "POST", "/acceptances",
+                    body={"deployment_id": "d2", "advisory_id": "A1", "until": 20, "day": 2},
+                    token="tok-t1", idem_key="ac-other",
+                )[0],
+                404,
+            )
+            # Team accepts own deployment -> 201 + exact replay + reuse 409
+            acc_body = {"deployment_id": "d1", "advisory_id": "A1", "until": 20, "day": 2}
+            sa1, _, ba1, rawa1 = self.request(
+                "POST", "/acceptances", body=acc_body, token="tok-t1", idem_key="ac-1"
+            )
+            self.assertEqual(sa1, 201)
+            self.assertEqual(ba1, {"acceptance": {"deployment_id": "d1", "advisory_id": "A1", "from": 2, "until": 20}})
+            sa2, _, _, rawa2 = self.request(
+                "POST", "/acceptances", body=acc_body, token="tok-t1", idem_key="ac-1"
+            )
+            self.assertEqual(sa2, 201)
+            self.assertEqual(rawa2, rawa1)
+            self.assertEqual(
+                self.request(
+                    "POST", "/acceptances",
+                    body={"deployment_id": "d1", "advisory_id": "A1", "until": 25, "day": 2},
+                    token="tok-t1", idem_key="ac-1",
+                )[0],
+                409,
+            )
+
+            # Withdrawal: validation, 200, replay, 409 reuse, and 409 withdrawn on second withdrawal/amendment
+            self.assertEqual(
+                self.request("POST", "/advisories/A1/withdrawal", body={"day": 3, "extra": 1}, token="tok-feed", idem_key="wd-bad")[0],
+                422,
+            )
+            sw1, _, bw1, raww1 = self.request(
+                "POST", "/advisories/A1/withdrawal", body={"day": 3}, token="tok-feed", idem_key="wd-1"
+            )
+            self.assertEqual(sw1, 200)
+            self.assertEqual(bw1["advisory"]["withdrawn_day"], 3)
+            sw2, _, _, raww2 = self.request(
+                "POST", "/advisories/A1/withdrawal", body={"day": 3}, token="tok-feed", idem_key="wd-1"
+            )
+            self.assertEqual(sw2, 200)
+            self.assertEqual(raww2, raww1)
+            self.assertEqual(
+                self.request("POST", "/advisories/A1/withdrawal", body={"day": 4}, token="tok-feed", idem_key="wd-1")[0],
+                409,
+            )
+            sw3, _, bw3, _ = self.request(
+                "POST", "/advisories/A1/withdrawal", body={"day": 4}, token="tok-feed", idem_key="wd-2"
+            )
+            self.assertEqual(sw3, 409)
+            self.assertEqual(bw3["error"]["code"], "withdrawn")
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def test_stage4_late_scan_stale_window_and_scan_floor(self):
+        self.assertEqual(self.reset()[0], 204)
+        # Advance high_day to 20
+        self.assertEqual(
+            self.request(
+                "POST", "/releases",
+                body={"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 20},
+                token="tok-feed", idem_key="ls-r1",
+            )[0],
+            201,
+        )
+        # Non-scan route at day 19 -> 409 stale_time
+        st_ns, _, b_ns, _ = self.request(
+            "POST", "/deployments/d1/changes",
+            body={"day": 19, "criticality": 5},
+            token="tok-ops", idem_key="ls-c1",
+        )
+        self.assertEqual(st_ns, 409)
+        self.assertEqual(b_ns["error"]["code"], "stale_time")
+
+        # Scan at day 5 (high_day - 15) -> 409 stale_time
+        st_too_old, _, b_too_old, _ = self.request(
+            "POST", "/deployments/d1/scans",
+            body={"day": 5, "packages": []},
+            token="tok-scan", idem_key="ls-s-old",
+        )
+        self.assertEqual(st_too_old, 409)
+        self.assertEqual(b_too_old["error"]["code"], "stale_time")
+
+        # Scan at day 6 (high_day - 14) -> 200 OK
+        st_edge, _, _, _ = self.request(
+            "POST", "/deployments/d1/scans",
+            body={"day": 6, "packages": []},
+            token="tok-scan", idem_key="ls-s-edge",
+        )
+        self.assertEqual(st_edge, 200)
+
+        # scan_floor blocks scans below the imported high day even inside high_day - 14
+        with self.server.app.lock:
+            self.server.app.state.scan_floor = 12
+        st_fl, _, b_fl, _ = self.request(
+            "POST", "/deployments/d2/scans",
+            body={"day": 11, "packages": []},
+            token="tok-scan", idem_key="ls-s-fl",
+        )
+        self.assertEqual(st_fl, 409)
+        self.assertEqual(b_fl["error"]["code"], "stale_time")
+        st_fl_ok, _, _, _ = self.request(
+            "POST", "/deployments/d2/scans",
+            body={"day": 12, "packages": []},
+            token="tok-scan", idem_key="ls-s-fl-ok",
+        )
+        self.assertEqual(st_fl_ok, 200)
+
+    def test_stage4_note_accepted_called_on_write_and_replay(self):
+        self.assertEqual(self.reset()[0], 204)
+        recorded = []
+
+        def fake_note(self, day):
+            recorded.append(day)
+            if day > self.high_day:
+                self.high_day = day
+
+        with patch.object(srv.State, "note_accepted", fake_note, create=True):
+            # 201 write calls note_accepted(10)
+            self.assertEqual(
+                self.request(
+                    "POST", "/releases",
+                    body={"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 10},
+                    token="tok-feed", idem_key="na-r1",
+                )[0],
+                201,
+            )
+            # Duplicate release (409) must NOT call note_accepted
+            self.assertEqual(
+                self.request(
+                    "POST", "/releases",
+                    body={"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 11},
+                    token="tok-feed", idem_key="na-r2",
+                )[0],
+                409,
+            )
+            # Late scan (200) calls note_accepted(4)
+            self.assertEqual(
+                self.request(
+                    "POST", "/deployments/d1/scans",
+                    body={"day": 4, "packages": []},
+                    token="tok-scan", idem_key="na-s1",
+                )[0],
+                200,
+            )
+            self.assertEqual(recorded, [10, 4])
+
+            # Journal replay calls note_accepted in journal order for accepted entries only
+            recorded.clear()
+            self.stop_server()
+            self.start_server()
+            self.assertEqual(recorded, [10, 4])
+
+    def test_stage3_export_import_mocked(self):
+        self.assertEqual(self.reset()[0], 204)
+        s3_state_dict = self.server.app.state.to_dict()
+        s3_state_dict["high_day"] = 7
+        s3_key_entry = {
+            "caller": "feed",
+            "key": "s3-rel-1",
+            "method": "POST",
+            "path": "/releases",
+            "canon_body": '{"day":7,"ecosystem":"plain","package":"libz","version":"1.0.0"}',
+            "status": 201,
+            "response": {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "requires": [], "day": 7}},
+        }
+        payload = {"format": "exposure-export/3", "state": s3_state_dict, "keys": [s3_key_entry]}
+        s3_doc = dict(payload)
+        s3_doc["mac"] = srv._compute_export_mac(payload)
+
+        converted = []
+
+        def fake_from_stage3_dict(cls, d):
+            converted.append(d)
+            return cls.from_dict(d)
+
+        with patch.object(srv.State, "from_stage3_dict", classmethod(fake_from_stage3_dict), create=True):
+            # Tampered /3 MAC rejected with 422
+            bad_s3 = copy.deepcopy(s3_doc)
+            bad_s3["state"]["high_day"] = 99
+            self.assertEqual(self.request("POST", "/_test/import", body=bad_s3)[0], 422)
+            self.assertEqual(self.request("GET", "/summary", token="tok-ops")[2]["day"], 0)
+
+            # Valid /3 import succeeds and replays byte-exact
+            self.assertEqual(self.request("POST", "/_test/import", body=s3_doc)[0], 204)
+            self.assertEqual(len(converted), 1)
+            self.assertEqual(self.request("GET", "/summary", token="tok-ops")[2]["day"], 7)
+            st_rep, _, body_rep, raw_rep = self.request(
+                "POST", "/releases",
+                body={"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 7},
+                token="tok-feed",
+                idem_key="s3-rel-1",
+            )
+            self.assertEqual(st_rep, 201)
+            self.assertEqual(body_rep, s3_key_entry["response"])
+            self.assertEqual(
+                raw_rep,
+                json.dumps(s3_key_entry["response"], separators=(",", ":")).encode("utf-8"),
+            )
+
+            # Re-exporting from stage-4 produces exposure-export/4
+            st_exp, _, exp4, _ = self.request("GET", "/_test/export")
+            self.assertEqual(st_exp, 200)
+            self.assertEqual(exp4["format"], "exposure-export/4")
+
+    @unittest.skipUnless(hasattr(srv.State, "from_stage3_dict"), "waiting for Stage 4 domain.py")
+    def test_stage3_export_import_end_to_end(self):
+        stage3_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "stage-3"))
+        import subprocess
+        with tempfile.TemporaryDirectory() as s3_data:
+            env = dict(os.environ, PORT="0", DATA_DIR=s3_data)
+            driver = (
+                "import http.client, json, threading, app.server as s3\n"
+                "srv = s3.make_server('127.0.0.1', 0, " + repr(s3_data) + ")\n"
+                "port = srv.server_port\n"
+                "t = threading.Thread(target=srv.serve_forever, daemon=True)\n"
+                "t.start()\n"
+                "def req(m, p, b=None, tok=None, k=None):\n"
+                "    c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)\n"
+                "    h = {}\n"
+                "    if tok: h['Authorization'] = f'Bearer {tok}'\n"
+                "    if k: h['Idempotency-Key'] = k\n"
+                "    pl = b'' if b is None else json.dumps(b).encode()\n"
+                "    if pl: h['Content-Type'] = 'application/json'\n"
+                "    c.request(m, p, body=pl or None, headers=h)\n"
+                "    r = c.getresponse(); d = r.read(); c.close()\n"
+                "    return r.status, (json.loads(d) if d else None)\n"
+                "assert req('POST', '/_test/reset', {'teams':[{'team_id':'t1','token':'tok-t1'}],"
+                "'deployments':[{'deployment_id':'d1','team_id':'t1','criticality':3,'windows':[0,1]}],"
+                "'feed_token':'tok-f','scanner_token':'tok-s','ops_token':'tok-o'})[0] == 204\n"
+                "st_r, rel = req('POST', '/releases', {'ecosystem':'wren','package':'libz','version':'1.0.0','day':1}, 'tok-f', 'r3-1')\n"
+                "assert st_r == 201\n"
+                "assert req('POST', '/advisories', {'advisory_id':'A1','ecosystem':'wren','package':'libz','ranges':[{'introduced':None,'fixed':'2.0.0'}],'severity':80,'likelihood':100,'day':1}, 'tok-f', 'a3-1')[0] == 201\n"
+                "assert req('POST', '/deployments/d1/scans', {'day':5,'packages':[{'ecosystem':'wren','package':'libz','version':'1.0.0+b1'}]}, 'tok-s', 'sc3-1')[0] == 200\n"
+                "_, summary = req('GET', '/summary', tok='tok-o')\n"
+                "_, exported = req('GET', '/_test/export')\n"
+                "srv.shutdown(); srv.server_close(); t.join(5)\n"
+                "print(json.dumps({'summary': summary, 'release_resp': rel, 'exported': exported}))\n"
+            )
+            raw_out = subprocess.check_output(
+                [sys.executable, "-c", driver],
+                cwd=stage3_dir,
+                env=env,
+                text=True,
+            )
+            s3_result = json.loads(raw_out)
+            exported = s3_result["exported"]
+            self.assertEqual(exported["format"], "exposure-export/3")
+
+            self.assertEqual(self.request("POST", "/_test/import", body=exported)[0], 204)
+            st_sum, _, s4_sum, _ = self.request("GET", "/summary", token="tok-o")
+            self.assertEqual(st_sum, 200)
+            self.assertEqual(s4_sum, s3_result["summary"])
+
+            # Scan before imported high_day (5) -> 409 stale_time; at 5 -> 200
+            self.assertEqual(
+                self.request("POST", "/deployments/d1/scans", body={"day": 4, "packages": []}, token="tok-s", idem_key="s4-fl")[0],
+                409,
+            )
+            # known below imported high_day (5) -> 422
+            self.assertEqual(
+                self.request("GET", "/exposures?as_of=5&known=4", token="tok-o")[0],
+                422,
+            )
+            self.assertEqual(
+                self.request("GET", "/exposures?as_of=5&known=5", token="tok-o")[0],
+                200,
+            )
+            # Byte-exact replay of stage-3 release response
+            st_rep, _, rel_rep, _ = self.request(
+                "POST", "/releases",
+                body={"ecosystem": "wren", "package": "libz", "version": "1.0.0", "day": 1},
+                token="tok-f",
+                idem_key="r3-1",
+            )
+            self.assertEqual(st_rep, 201)
+            self.assertEqual(rel_rep, s3_result["release_resp"])
+
+            # Re-exporting produces exposure-export/4
+            st_e4, _, exp4, _ = self.request("GET", "/_test/export")
+            self.assertEqual(st_e4, 200)
+            self.assertEqual(exp4["format"], "exposure-export/4")
 
 
 if __name__ == "__main__":

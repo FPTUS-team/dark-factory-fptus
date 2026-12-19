@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Load, concurrency, export/import, and Docker kill -9 restart benchmark for Exposure Stage 2.
+"""Load, concurrency, export/import, and Docker kill -9 restart benchmark for Exposure Stage 4.
 
 Loads the Stage 1 max volume (20 teams, 300 deployments, 100 packages, 3,000 releases,
 600 advisories, 180 days) spread across all four ecosystems (plain, wren, heron, crane),
-with same-version alternate texts, yanks, freezes, ecosystem-filtered reads, and
-50-way concurrent bursts. Uses Python 3.12 standard library only.
+with same-version alternate texts, yanks, freezes, late scans, amendments, withdrawals,
+acceptances, as_of+known reads, ecosystem-filtered reads, and 50-way concurrent bursts.
+Uses Python 3.12 standard library only.
 """
 
 from __future__ import annotations
@@ -354,9 +355,16 @@ def run_load(
             earlier_route_counts[route_label] += 1
         return st, raw
 
-    # Track active freezes to verify plans respect them
+    # Track active freezes, published advisories, and withdrawn advisories
     frozen_ranges: dict[str, list[tuple[int, int]]] = defaultdict(list)
     yanked_pairs: set[tuple[str, str, str]] = set()
+    published_advs: dict[str, dict] = {}
+    withdrawn_advs: set[str] = set()
+    accepted_pairs: set[tuple[str, str]] = set()
+    late_scan_count = 0
+    amend_count = 0
+    withdraw_count = 0
+    acceptance_count = 0
     # Keep track of alternate text versions emitted on yanks for checking canonical matching
     yanked_count = 0
     freeze_count = 0
@@ -434,7 +442,7 @@ def run_load(
 
         # Advisories for this day
         for adv_body in advisories_by_day.get(day, ()):
-            do_keyed(
+            st_adv, _ = do_keyed(
                 "POST /advisories",
                 "POST",
                 "/advisories",
@@ -443,18 +451,65 @@ def run_load(
                 (201,),
                 "adv",
             )
+            if st_adv == 201:
+                published_advs[adv_body["advisory_id"]] = adv_body
 
-        # Flag ~10% of advisories exploited
+        # Flag ~10% of advisories exploited (with `since` on half when day > pub_day)
         for aid in exploit_by_day.get(day, ()):
+            if aid in withdrawn_advs:
+                continue
+            pub_d = published_advs.get(aid, {}).get("day", day)
+            exp_body = {"day": day}
+            if day > pub_d and rng.random() < 0.5:
+                exp_body["since"] = rng.randint(pub_d, day - 1)
             do_keyed(
                 "POST /advisories/{id}/exploited",
                 "POST",
                 f"/advisories/{aid}/exploited",
                 feed_headers,
-                {"day": day},
+                exp_body,
                 (200,),
                 "exp",
             )
+
+        # Stage 4: Amendments (~every 3rd day)
+        if day >= 2 and day % 3 == 0 and amend_count < 60:
+            active_ids = [a for a in published_advs if a not in withdrawn_advs]
+            if active_ids:
+                aid = active_ids[rng.randrange(len(active_ids))]
+                adv_info = published_advs[aid]
+                new_sev = max(10, min(100, adv_info["severity"] + rng.choice([-15, -10, 10, 15])))
+                amend_body = {"day": day, "severity": new_sev}
+                st_am, _ = do_keyed(
+                    "POST /advisories/{id}/amendments",
+                    "POST",
+                    f"/advisories/{aid}/amendments",
+                    feed_headers,
+                    amend_body,
+                    (200,),
+                    "amend",
+                )
+                if st_am == 200:
+                    adv_info["severity"] = new_sev
+                    amend_count += 1
+
+        # Stage 4: Withdrawals (sparse, ~20 over the quarter)
+        if day >= 15 and day % 8 == 0 and withdraw_count < 20:
+            active_ids = [a for a in published_advs if a not in withdrawn_advs]
+            if active_ids:
+                aid = active_ids[rng.randrange(len(active_ids))]
+                st_wd, _ = do_keyed(
+                    "POST /advisories/{id}/withdrawal",
+                    "POST",
+                    f"/advisories/{aid}/withdrawal",
+                    feed_headers,
+                    {"day": day},
+                    (200,),
+                    "wd",
+                )
+                if st_wd == 200:
+                    withdrawn_advs.add(aid)
+                    withdraw_count += 1
 
         # Scans: all 300 deployments on day 0, ~10% (30 deployments) on days 1..179
         if day == 0:
@@ -482,6 +537,58 @@ def run_load(
                 (200,),
                 "scan",
             )
+
+        # Stage 4: Late scans (1..14 days back)
+        if day >= 1:
+            n_late = 2 if day < 90 else 3
+            for did in rng.sample(dep_ids, n_late):
+                back = rng.randint(1, min(14, day))
+                scan_day = day - back
+                pkgs_payload = [
+                    {"ecosystem": pk[0], "package": pk[1], "version": v}
+                    for pk, v in dep_packages[did].items()
+                ]
+                st_ls, _ = do_keyed(
+                    "POST /deployments/{id}/scans [late]",
+                    "POST",
+                    f"/deployments/{did}/scans",
+                    scanner_headers,
+                    {"day": scan_day, "packages": pkgs_payload},
+                    (200,),
+                    "lscan",
+                )
+                if st_ls == 200:
+                    late_scan_count += 1
+
+        # Stage 4: Acceptances on open exposures
+        if day >= 5 and day % 3 == 0 and acceptance_count < 60:
+            st_le, raw_le, dt_le = pool.request("GET", "/exposures?limit=25", headers=ops_headers)
+            metrics.record("GET /exposures", st_le, (200,), dt_le)
+            if st_le == 200:
+                for row in json.loads(raw_le.decode("utf-8")).get("exposures", []):
+                    pair = (row["deployment_id"], row["advisory_id"])
+                    if pair in accepted_pairs or row.get("accepted_until") is not None:
+                        continue
+                    use_team = (acceptance_count % 2 == 1)
+                    hdrs = {"Authorization": f"Bearer {team_token_by_id[dep_team[pair[0]]]}"} if use_team else ops_headers
+                    st_ac, _ = do_keyed(
+                        "POST /acceptances",
+                        "POST",
+                        "/acceptances",
+                        hdrs,
+                        {
+                            "deployment_id": pair[0],
+                            "advisory_id": pair[1],
+                            "until": day + 30,
+                            "day": day,
+                        },
+                        (201,),
+                        "acc",
+                    )
+                    if st_ac == 201:
+                        accepted_pairs.add(pair)
+                        acceptance_count += 1
+                    break
 
         # Ask for a plan every day with slots 20-60
         if not skip_plans:
@@ -536,15 +643,22 @@ def run_load(
         last_summary_status = st
         last_summary_raw = raw
 
-        # Historical as_of reads every day (exercising /exposures, /summary, and /deployments/{id})
+        # Historical as_of + known reads every day
         ao_day = rng.randint(0, day)
+        kn_day = rng.randint(ao_day, day)
         ao_dep = dep_ids[day % len(dep_ids)]
         st, _, dt = pool.request("GET", f"/exposures?as_of={ao_day}&limit=50", headers=ops_headers)
         metrics.record("GET /exposures?as_of", st, (200,), dt)
+        st, _, dt = pool.request("GET", f"/exposures?as_of={ao_day}&known={kn_day}&limit=50", headers=ops_headers)
+        metrics.record("GET /exposures?as_of&known", st, (200,), dt)
         st, ao_sum_raw, dt = pool.request("GET", f"/summary?as_of={ao_day}", headers=ops_headers)
         metrics.record("GET /summary?as_of", st, (200,), dt)
         if st == 200 and json.loads(ao_sum_raw.decode("utf-8")).get("day") != ao_day:
             metrics.unexpected.append(f"GET /summary?as_of={ao_day}: returned wrong day")
+        st, kn_sum_raw, dt = pool.request("GET", f"/summary?as_of={ao_day}&known={kn_day}", headers=ops_headers)
+        metrics.record("GET /summary?as_of&known", st, (200,), dt)
+        if st == 200 and json.loads(kn_sum_raw.decode("utf-8")).get("day") != ao_day:
+            metrics.unexpected.append(f"GET /summary?as_of={ao_day}&known={kn_day}: returned wrong day")
         st, _, dt = pool.request("GET", f"/deployments/{ao_dep}?as_of={ao_day}", headers=ops_headers)
         metrics.record("GET /deployments/{id}?as_of", st, (200,), dt)
 
@@ -636,7 +750,7 @@ def run_load(
     last_summary_status = st
     last_summary_raw = raw
 
-    # Explicit end-of-quarter as_of reads on day 0 and day 179
+    # Explicit end-of-quarter as_of & known reads on day 0, 90, and day 179
     for ao_target in (0, 179):
         st, _, dt = pool.request("GET", f"/exposures?as_of={ao_target}&limit=500", headers=ops_headers)
         metrics.record(f"GET /exposures?as_of={ao_target}", st, (200,), dt)
@@ -644,6 +758,11 @@ def run_load(
         metrics.record(f"GET /summary?as_of={ao_target}", st, (200,), dt)
         st, _, dt = pool.request("GET", f"/deployments/{dep_ids[0]}?as_of={ao_target}", headers=ops_headers)
         metrics.record(f"GET /deployments/{{id}}?as_of={ao_target}", st, (200,), dt)
+    for ao_target, kn_target in ((0, 179), (90, 179), (179, 179)):
+        st, _, dt = pool.request("GET", f"/exposures?as_of={ao_target}&known={kn_target}&limit=500", headers=ops_headers)
+        metrics.record("GET /exposures?as_of&known [eoy]", st, (200,), dt)
+        st, _, dt = pool.request("GET", f"/summary?as_of={ao_target}&known={kn_target}", headers=ops_headers)
+        metrics.record("GET /summary?as_of&known [eoy]", st, (200,), dt)
 
     # Dashboard check
     dash_st, dash_raw, dash_dt = pool.request("GET", "/dashboard")
@@ -685,6 +804,10 @@ def run_load(
         "yanked_count": yanked_count,
         "freeze_count": freeze_count,
         "releases_with_requires": releases_with_requires,
+        "late_scan_count": late_scan_count,
+        "amend_count": amend_count,
+        "withdraw_count": withdraw_count,
+        "acceptance_count": acceptance_count,
     }
 
 
@@ -787,8 +910,8 @@ def verify_post_restart(
 
 def run_docker_benchmark(args: argparse.Namespace) -> int:
     stage_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    volume_name = f"exposure-s2-load-vol-{os.getpid()}"
-    container_name = f"exposure-s2-load-{os.getpid()}"
+    volume_name = f"exposure-s4-load-vol-{os.getpid()}"
+    container_name = f"exposure-s4-load-{os.getpid()}"
     port = args.port
     base_url = f"http://127.0.0.1:{port}"
 
@@ -879,7 +1002,14 @@ def report_and_check(
     imp_res: dict | None = None,
     restart_info: dict | None = None,
 ) -> int:
-    print(f"\nWorkload summary: yanks={load_res['yanked_count']} freezes={load_res['freeze_count']} releases_with_requires={load_res.get('releases_with_requires', 0)}")
+    print(
+        f"\nWorkload summary: yanks={load_res['yanked_count']} freezes={load_res['freeze_count']} "
+        f"releases_with_requires={load_res.get('releases_with_requires', 0)} "
+        f"late_scans={load_res.get('late_scan_count', 0)} "
+        f"amendments={load_res.get('amend_count', 0)} "
+        f"withdrawals={load_res.get('withdraw_count', 0)} "
+        f"acceptances={load_res.get('acceptance_count', 0)}"
+    )
     print("\n=== Per-Route Latency Report ===")
     print(f"{'Route':<46} {'Count':>7} {'Avg(ms)':>10} {'p99(ms)':>10} {'Max(ms)':>10}")
     print("-" * 87)
@@ -934,7 +1064,7 @@ def report_and_check(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Exposure Stage 3 load and restart benchmark.")
+    parser = argparse.ArgumentParser(description="Exposure Stage 4 load and restart benchmark.")
     parser.add_argument(
         "--base-url",
         default=os.environ.get("BASE_URL", "http://127.0.0.1:8080"),
@@ -951,7 +1081,7 @@ def main() -> int:
         action="store_true",
         help="Run full load + docker kill -s KILL + docker start restart check using Docker",
     )
-    parser.add_argument("--image", default="exposure-s3", help="Docker image tag for --docker mode")
+    parser.add_argument("--image", default="exposure-s4", help="Docker image tag for --docker mode")
     parser.add_argument("--no-build", action="store_true", help="Skip docker build in --docker mode")
     parser.add_argument("--port", type=int, default=18080, help="Host/container port in --docker mode")
     args = parser.parse_args()
