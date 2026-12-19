@@ -276,50 +276,30 @@ class ReferenceModel:
                     break
             return res
 
-        def compute_via(eco: str, target_pkg: str, pkgs: dict[tuple[str, str], str]) -> list[str]:
-            # Reverse dependency graph over packages installed in this deployment
-            rev: dict[str, list[str]] = {}
-            for (pe, pp), pver in pkgs.items():
-                if pe != eco:
-                    continue
+        def compute_via_map(pkgs: dict[tuple[str, str], str]) -> dict[tuple[str, str], list[str]]:
+            # Exact Stage 3 listed-edges rule (world_3.tops):
+            # a package requires another when the running release lists it in `requires`
+            # (whether or not the range holds); top-level = running packages not listed
+            # by any running package.
+            edges: dict[tuple[str, str], list[tuple[str, str]]] = {}
+            required: set[tuple[str, str]] = set()
+            for pk, pver in pkgs.items():
+                pe, pp = pk
                 reqs = rel_requires.get((pe, pp, ver_key(pe, pver)), [])
-                for (dep_eco, dep_pkg), rng in reqs:
-                    if dep_eco != eco:
-                        continue
-                    dep_ver = pkgs.get((dep_eco, dep_pkg))
-                    if dep_ver is not None and in_ranges(eco, dep_ver, [rng]):
-                        rev.setdefault(dep_pkg, []).append(pp)
-            # Reachable ancestors excluding target_pkg
-            visited: set[str] = set()
-            stack = list(rev.get(target_pkg, ()))
-            while stack:
-                cur = stack.pop()
-                if cur == target_pkg or cur in visited:
-                    continue
-                visited.add(cur)
-                for parent in rev.get(cur, ()):
-                    if parent not in visited and parent != target_pkg:
-                        stack.append(parent)
-            # Keep only roots (no parent in installed packages outside cycle) or check Stage-3 rule:
-            # Stage-3 rule: `via` is sorted list of direct dependents that have NO other installed
-            # package requiring them (i.e. roots of the subgraph reaching target_pkg).
-            # Actually in Stage 3, `via` is sorted list of installed top-level packages that
-            # have no installed package requiring them and transitively reach target_pkg.
-            all_required: set[str] = set()
-            for p_list in rev.values():
-                all_required.update(p_list)
-            # Re-verify Stage-3 rule: has_incoming means some OTHER installed pkg requires it
-            has_incoming: set[str] = set()
-            for (pe, pp), pver in pkgs.items():
-                if pe != eco:
-                    continue
-                for (dep_eco, dep_pkg), rng in rel_requires.get((pe, pp, ver_key(pe, pver)), []):
-                    if dep_eco == eco and dep_pkg != pp:
-                        dv = pkgs.get((dep_eco, dep_pkg))
-                        if dv is not None and in_ranges(eco, dv, [rng]):
-                            has_incoming.add(dep_pkg)
-            roots = sorted(p for p in visited if p not in has_incoming)
-            return roots
+                dsts = [dep_pk for dep_pk, _rng in reqs if dep_pk in pkgs]
+                edges[pk] = dsts
+                required.update(dsts)
+            via_sets: dict[tuple[str, str], set[str]] = {pk: set() for pk in pkgs}
+            for top in sorted(set(pkgs.keys()) - required):
+                seen: set[tuple[str, str]] = set()
+                stack = [top]
+                while stack:
+                    cur = stack.pop()
+                    if cur not in seen:
+                        seen.add(cur)
+                        via_sets[cur].add(top[1])
+                        stack.extend(edges[cur])
+            return {pk: sorted(names) for pk, names in via_sets.items()}
 
         # Evaluate each (did, aid) across the union of moments affecting dep or adv
         exposures: dict[tuple[str, str], dict] = {}
@@ -337,6 +317,7 @@ class ReferenceModel:
             for _sd, _ss, pkgs in d_scans:
                 d_pk_union.update(pkgs.keys())
             final_pkgs = d_scans[-1][2]
+            final_via = compute_via_map(final_pkgs)
 
             for aid in sorted(adv_meta):
                 eco, pkg, _pub_day, _lik = adv_meta[aid]
@@ -390,6 +371,7 @@ class ReferenceModel:
                     "fix_by": fix_by,
                     "overdue": is_overdue,
                     "exploited": is_exploited,
+                    "via": final_via[(eco, pkg)],
                     "accepted_until": accepted_until,
                 }
                 open_count += 1
@@ -546,7 +528,7 @@ def compare_view(
         extra = sorted(got_keys - exp_keys)[:5]
         errs.append(f"[{label}] exposures{qs} keys mismatch: missing={missing} extra={extra}")
 
-    fields = ("opened_day", "fix_by", "overdue", "exploited", "accepted_until", "version")
+    fields = ("opened_day", "fix_by", "overdue", "exploited", "via", "accepted_until", "version")
     for pair in sorted(exp_keys & got_keys):
         ev = expected_exps[pair]
         gv = got_exps[pair]
@@ -561,13 +543,48 @@ def compare_view(
 # ---------------------------------------------------------------------------
 
 PACKAGES = [
-    ("plain", "liba", ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "2.0.0"]),
-    ("plain", "libb", ["1.0.0", "1.1.0", "1.2.0", "2.0.0"]),
-    ("wren", "wlib", ["1.0.0-alpha.1", "1.0.0", "1.1.0", "1.2.0", "2.0.0"]),
-    ("wren", "wapp", ["1.0.0", "1.1.0", "2.0.0"]),
+    # plain chain: papp -> pmid -> pleaf
+    ("plain", "pleaf", ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "2.0.0"]),
+    ("plain", "pmid", ["1.0.0", "1.1.0", "1.2.0", "2.0.0"]),
+    ("plain", "papp", ["1.0.0", "1.1.0", "2.0.0"]),
+    # wren cycle with entry: wentry -> wca <-> wcb
+    ("wren", "wca", ["1.0.0-alpha.1", "1.0.0", "1.1.0", "2.0.0"]),
+    ("wren", "wcb", ["1.0.0", "1.1.0", "2.0.0"]),
+    ("wren", "wentry", ["1.0.0", "1.1.0", "2.0.0"]),
+    # heron diamond: htop -> hleft -> hcore, htop -> hright -> hcore
     ("heron", "hcore", ["1.0", "1.1", "1.2", "2.0"]),
+    ("heron", "hleft", ["1.0", "1.1", "2.0"]),
+    ("heron", "hright", ["1.0", "1.1", "2.0"]),
+    ("heron", "htop", ["1.0", "1.1", "2.0"]),
+    # crane standalone
     ("crane", "cutil", ["1.0~rc1-1", "1.0-1", "1.1-1", "2.0-1"]),
 ]
+
+
+def _requires_for(eco: str, pkg: str, version: str) -> list[dict]:
+    if (eco, pkg) == ("plain", "pmid"):
+        # pmid 1.1.0+ drops its requirement on pleaf so upgrades/late scans flip `via`.
+        if version == "1.0.0":
+            return [{"package": "pleaf", "range": {"introduced": "1.0.0", "fixed": None}}]
+        return []
+    if (eco, pkg) == ("plain", "papp"):
+        return [{"package": "pmid", "range": {"introduced": "1.0.0", "fixed": None}}]
+    if (eco, pkg) == ("wren", "wca"):
+        return [{"package": "wcb", "range": {"introduced": "1.0.0", "fixed": None}}]
+    if (eco, pkg) == ("wren", "wcb"):
+        return [{"package": "wca", "range": {"introduced": "1.0.0-alpha.1", "fixed": None}}]
+    if (eco, pkg) == ("wren", "wentry"):
+        return [{"package": "wca", "range": {"introduced": "1.0.0-alpha.1", "fixed": None}}]
+    if (eco, pkg) == ("heron", "hleft"):
+        return [{"package": "hcore", "range": {"introduced": "1.0", "fixed": None}}]
+    if (eco, pkg) == ("heron", "hright"):
+        return [{"package": "hcore", "range": {"introduced": "1.0", "fixed": None}}]
+    if (eco, pkg) == ("heron", "htop"):
+        return [
+            {"package": "hleft", "range": {"introduced": "1.0", "fixed": None}},
+            {"package": "hright", "range": {"introduced": "1.0", "fixed": None}},
+        ]
+    return []
 
 
 def run_seed(client: HttpClient, seed: int, days: int = 28, failed_upgrades: bool = False) -> tuple[ReferenceModel, list[str], list[dict]]:
@@ -609,10 +626,10 @@ def run_seed(client: HttpClient, seed: int, days: int = 28, failed_upgrades: boo
     rosters: dict[str, dict[tuple[str, str], str]] = {did: {} for did in DEP_IDS}
     adv_counter = 0
 
-    # Day 0: release initial versions (first 2 versions of each package + requires wapp -> wlib)
+    # Day 0: release initial versions (first 2 versions of each package with chain/diamond/cycle requires)
     for eco, pkg, ladder in PACKAGES:
         for v in ladder[:2]:
-            reqs = [{"package": "wlib", "range": {"introduced": "1.0.0-alpha.1", "fixed": None}}] if (eco, pkg) == ("wren", "wapp") else []
+            reqs = _requires_for(eco, pkg, v)
             body = {"ecosystem": eco, "package": pkg, "version": v, "requires": reqs, "day": 0}
             must_post("/releases", body, FEED_TOKEN, 201, "rel")
             model.record(0, "release", body)
@@ -642,7 +659,7 @@ def run_seed(client: HttpClient, seed: int, days: int = 28, failed_upgrades: boo
 
     # Day 0: initial scans
     for did in DEP_IDS:
-        chosen = rng.sample(PACKAGES, rng.randint(2, 4))
+        chosen = rng.sample(PACKAGES, rng.randint(4, 7))
         pkgs_map = {(e, p): released[(e, p)][0] for e, p, _ in chosen}
         rosters[did] = pkgs_map
         payload = {"day": 0, "packages": [{"ecosystem": e, "package": p, "version": v} for (e, p), v in pkgs_map.items()]}
@@ -675,7 +692,7 @@ def run_seed(client: HttpClient, seed: int, days: int = 28, failed_upgrades: boo
             rel_list = released[(eco, pkg)]
             if len(rel_list) < len(ladder) and rng.random() < 0.2:
                 nv = ladder[len(rel_list)]
-                reqs = [{"package": "wlib", "range": {"introduced": "1.0.0-alpha.1", "fixed": None}}] if (eco, pkg) == ("wren", "wapp") else []
+                reqs = _requires_for(eco, pkg, nv)
                 body = {"ecosystem": eco, "package": pkg, "version": nv, "requires": reqs, "day": day}
                 must_post("/releases", body, FEED_TOKEN, 201, "rel")
                 model.record(day, "release", body)
@@ -782,7 +799,7 @@ def run_seed(client: HttpClient, seed: int, days: int = 28, failed_upgrades: boo
             scan_day = day - back
             did = rng.choice(DEP_IDS)
             # Pick packages from releases that already exist (accepted earlier)
-            chosen = rng.sample(PACKAGES, rng.randint(1, 4))
+            chosen = rng.sample(PACKAGES, rng.randint(3, 6))
             pkgs = [{"ecosystem": e, "package": p, "version": rng.choice(released[(e, p)])} for e, p, _ in chosen]
             payload = {"day": scan_day, "packages": pkgs}
             must_post(f"/deployments/{did}/scans", payload, SCANNER_TOKEN, 200, "lsc")

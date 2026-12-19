@@ -193,7 +193,7 @@ class OracleService:
                     "fix_by": e["fix_by"],
                     "exploited": e["exploited"],
                     "overdue": e["overdue"],
-                    "via": [],
+                    "via": e["via"],
                     "accepted_until": e["accepted_until"],
                 })
             after = params.get("after")
@@ -367,7 +367,7 @@ def _compare_rows_and_summary(
             f"[{label}] keys differ: missing={sorted(want_keys - got_keys)[:5]} "
             f"extra={sorted(got_keys - want_keys)[:5]}"
         )
-    fields = ("opened_day", "fix_by", "overdue", "accepted_until", "exploited", "version")
+    fields = ("opened_day", "fix_by", "overdue", "accepted_until", "exploited", "via", "version")
     for pair in sorted(want_keys & got_keys):
         wr = want_map[pair]
         gr = got_exps[pair]
