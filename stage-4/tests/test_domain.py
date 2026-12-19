@@ -1542,5 +1542,89 @@ class TestStage4Domain(unittest.TestCase):
                     self.assertEqual(got_api, expected, f"seed={seed} API as_of={as_of} known={known}")
 
 
+    def test_stage4_export_import_performance_at_scale(self):
+        """S4-B3 regression: compact /4 to_dict + round-trip at §2 scale (300 deps, 600 advs, 180 days)."""
+        rng = random.Random(42)
+        reset = {
+            "teams": [{"team_id": f"t{i:02d}", "token": f"tok-t{i:02d}"} for i in range(20)],
+            "deployments": [
+                {"deployment_id": f"d{i:03d}", "team_id": f"t{i % 20:02d}", "criticality": rng.randint(1, 5), "windows": [i % 7, (i + 3) % 7]}
+                for i in range(300)
+            ],
+            "feed_token": "tok-f", "scanner_token": "tok-s", "ops_token": "tok-o",
+        }
+        s = State.from_reset(reset)
+        pkgs = [f"pkg-{i:02d}" for i in range(100)]
+        vers = [f"1.{v}.0" for v in range(30)]
+        for p in pkgs:
+            for v in vers:
+                s.apply_release({"package": p, "version": v, "day": 0})
+                s.note_accepted(0)
+        adv_ids = []
+        for i in range(600):
+            aid = f"A{i:03d}"
+            p = pkgs[i % 100]
+            s.apply_advisory({
+                "advisory_id": aid, "package": p,
+                "ranges": [{"introduced": "1.0.0", "fixed": f"1.{rng.randint(5, 25)}.0"}],
+                "severity": rng.randint(20, 100), "likelihood": 100, "day": 0,
+            })
+            s.note_accepted(0)
+            adv_ids.append(aid)
+
+        dep_pkgs = {f"d{i:03d}": {p: f"1.{rng.randint(0, 15)}.0" for p in rng.sample(pkgs, 30)} for i in range(300)}
+        for did, pm in dep_pkgs.items():
+            s.apply_scan(did, {"day": 0, "packages": [{"package": p, "version": v} for p, v in pm.items()]})
+            s.note_accepted(0)
+        dep_ids = list(dep_pkgs.keys())
+        for d in range(1, 180):
+            for did in rng.sample(dep_ids, 20):
+                pm = dep_pkgs[did]
+                p = rng.choice(list(pm.keys()))
+                pm[p] = f"1.{rng.randint(0, 29)}.0"
+                s.apply_scan(did, {"day": d, "packages": [{"package": k, "version": v} for k, v in pm.items()]})
+                s.note_accepted(d)
+            if d >= 14:
+                for _ in range(2):
+                    did = rng.choice(dep_ids)
+                    ld = d - rng.randint(1, 14)
+                    pm = dict(dep_pkgs[did])
+                    p = rng.choice(list(pm.keys()))
+                    pm[p] = f"1.{rng.randint(0, 29)}.0"
+                    s.apply_scan(did, {"day": ld, "packages": [{"package": k, "version": v} for k, v in pm.items()]})
+                    s.note_accepted(ld)
+            if d % 10 == 0:
+                aid = rng.choice(adv_ids)
+                if s.advisories[aid]["withdrawn_day"] is None:
+                    s.apply_amendment(aid, {"day": d, "severity": rng.randint(20, 100)})
+                    s.note_accepted(d)
+            if d % 30 == 0:
+                aid = rng.choice(adv_ids)
+                if s.advisories[aid]["withdrawn_day"] is None:
+                    s.apply_withdrawal(aid, {"day": d})
+                    s.note_accepted(d)
+            if d % 15 == 0:
+                aid = rng.choice(adv_ids)
+                if s.advisories[aid]["withdrawn_day"] is None and s.advisories[aid]["exploited_day"] is None:
+                    s.apply_exploited(aid, {"day": d, "since": max(0, d - 5)})
+                    s.note_accepted(d)
+            if d % 5 == 0 and s.exposures:
+                did, aid = rng.choice(list(s.exposures.keys()))
+                s.apply_acceptance("ops", {"deployment_id": did, "advisory_id": aid, "day": d, "until": d + 30})
+                s.note_accepted(d)
+
+        t0 = time.perf_counter()
+        doc = s.to_dict()
+        dt_to_dict = (time.perf_counter() - t0) * 1000.0
+        raw = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+        t1 = time.perf_counter()
+        restored = State.from_dict(json.loads(raw.decode("utf-8")))
+        dt_from_dict = (time.perf_counter() - t1) * 1000.0
+
+        self.assertLess(dt_to_dict, 700.0, f"to_dict took {dt_to_dict:.1f} ms")
+        self.assertLess(dt_from_dict, 3000.0, f"loads+from_dict took {dt_from_dict:.1f} ms")
+        self.assertEqual(restored.to_dict(), doc)
+
+
 if __name__ == "__main__":
     unittest.main()
