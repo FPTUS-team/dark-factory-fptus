@@ -67,138 +67,156 @@ def _discount_weights(horizon: int, discount: float) -> tuple[list[float], float
 _DISC_POWERS, _DISC_SUM = _discount_weights(_LOOKAHEAD_DAYS, _DISCOUNT)
 
 
-def _precompute_packages(state, needed_pkgs: set[str], day: int) -> tuple[dict, dict]:
-    """Precompute advisory range bitmasks per release and exploit curves per advisory."""
-    pkg_cache: dict[str, tuple[list[dict], dict[str, int], list[tuple[tuple[int, int, int], str, int]]]] = {}
-    adv_ef_cache: dict[str, list[float]] = {}
+def _adv_unit_avgs(adv: dict, day: int) -> tuple[float, ...]:
+    """Return unit (crit=1) horizon-average loss indexed by clamped (fix_by - day) + 1 in [0..7].
+
+    Index 0 corresponds to fix_by - day <= -1 (overdue every day in [day, day+6]).
+    Index 7 corresponds to fix_by - day >= 6 (never overdue in [day, day+6]).
+    """
+    sev = adv["severity"]
+    efs = [_expected_exploit_factor(adv, day, day + k) for k in range(_LOOKAHEAD_DAYS)]
+    scale = sev / _DISC_SUM
+    disc = _DISC_POWERS
+    weighted = [disc[k] * efs[k] for k in range(_LOOKAHEAD_DAYS)]
+    total = sum(weighted)
+    # Build prefix sums so offset `off = k_boundary` has k <= off at 1x and k > off at 5x.
+    out = [0.0] * (_LOOKAHEAD_DAYS + 1)
+    # index 0 => off = -1 => all 7 days at 5x
+    out[0] = 5.0 * total * scale
+    prefix = 0.0
+    for off in range(_LOOKAHEAD_DAYS):
+        prefix += weighted[off]
+        out[off + 1] = (prefix + 5.0 * (total - prefix)) * scale
+    return tuple(out)
+
+
+def _precompute_packages(state, needed_pkgs: set[str], day: int) -> dict:
+    """Precompute advisory range bitmasks, unit risk tables, and sorted release keys per package."""
+    pkg_cache: dict[str, tuple[list[tuple[float, ...]], dict[str, int], list[tuple[tuple[int, int, int], str, int]], dict]] = {}
+    adv_avg_cache: dict[str, tuple[float, ...]] = {}
+    vkey_cache: dict[str, tuple[int, int, int]] = {}
 
     for pkg in needed_pkgs:
-        releases = sorted(state.releases.get(pkg, ()), key=vkey)
+        rels_raw = state.releases.get(pkg, ())
+        keyed_rels = []
+        for ver in rels_raw:
+            vk = vkey_cache.get(ver)
+            if vk is None:
+                vk = vkey(ver)
+                vkey_cache[ver] = vk
+            keyed_rels.append((vk, ver))
+        keyed_rels.sort()
+
         adv_ids = state.advisories_by_package.get(pkg, ())
-        adv_objs = [state.advisories[aid] for aid in adv_ids]
-        adv_index = {aid: idx for idx, aid in enumerate(adv_ids)}
+        adv_avgs: list[tuple[float, ...]] = []
+        adv_index: dict[str, int] = {}
+        adv_ranges: list[list[dict]] = []
 
-        for adv in adv_objs:
-            aid = adv["advisory_id"]
-            if aid not in adv_ef_cache:
-                adv_ef_cache[aid] = [
-                    _expected_exploit_factor(adv, day, day + k)
-                    for k in range(_LOOKAHEAD_DAYS)
-                ]
+        for idx, aid in enumerate(adv_ids):
+            adv_index[aid] = idx
+            adv = state.advisories[aid]
+            unit_avgs = adv_avg_cache.get(aid)
+            if unit_avgs is None:
+                unit_avgs = _adv_unit_avgs(adv, day)
+                adv_avg_cache[aid] = unit_avgs
+            adv_avgs.append(unit_avgs)
+            adv_ranges.append(adv["ranges"])
 
-        ver_masks = []
-        for ver in releases:
+        ver_masks: list[tuple[tuple[int, int, int], str, int]] = []
+        for vk, ver in keyed_rels:
             mask = 0
-            for idx, adv in enumerate(adv_objs):
-                if in_ranges(ver, adv["ranges"]):
+            for idx, ranges in enumerate(adv_ranges):
+                if in_ranges(ver, ranges):
                     mask |= 1 << idx
-            ver_masks.append((vkey(ver), ver, mask))
+            ver_masks.append((vk, ver, mask))
 
-        pkg_cache[pkg] = (adv_objs, adv_index, ver_masks)
+        pkg_cache[pkg] = (adv_avgs, adv_index, ver_masks, {})
 
-    return pkg_cache, adv_ef_cache
-
-
-def _exposure_horizon_avg(
-    crit: int,
-    severity: int,
-    fix_by: int,
-    efs: list[float],
-    day: int,
-) -> float:
-    base = crit * severity
-    acc = 0.0
-    for k in range(_LOOKAHEAD_DAYS):
-        overdue_mult = 5.0 if (day + k) > fix_by else 1.0
-        acc += _DISC_POWERS[k] * efs[k] * overdue_mult
-    return base * (acc / _DISC_SUM)
+    return pkg_cache
 
 
 def _best_upgrade_for_pair(
-    dep: dict,
-    cur_ver: str,
+    crit: int,
+    cur_key: tuple[int, int, int],
     exps: list[dict],
     pkg_entry: tuple,
-    adv_ef_cache: dict[str, list[float]],
     day: int,
 ) -> tuple[float, str] | None:
     """Choose the best newer released version closing at least one open exposure."""
-    cur_key = vkey(cur_ver)
-    adv_objs, adv_index, ver_masks = pkg_entry
+    adv_avgs, adv_index, ver_masks, cand_cache = pkg_entry
 
     open_mask = 0
-    open_by_idx: dict[int, dict] = {}
+    open_unit_by_idx: dict[int, float] = {}
     for exp in exps:
         idx = adv_index[exp["advisory_id"]]
         open_mask |= 1 << idx
-        open_by_idx[idx] = exp
+        off = exp["fix_by"] - day
+        if off < -1:
+            slot = 0
+        elif off >= _LOOKAHEAD_DAYS - 1:
+            slot = _LOOKAHEAD_DAYS
+        else:
+            slot = off + 1
+        open_unit_by_idx[idx] = adv_avgs[idx][slot]
 
-    # Deduplicate candidate versions with identical advisory coverage, preferring newer.
-    mask_best_ver: dict[int, tuple[tuple[int, int, int], str]] = {}
-    for vk, ver, mask in ver_masks:
-        if vk <= cur_key:
-            continue
-        if (open_mask & ~mask) == 0:
-            continue
-        prev = mask_best_ver.get(mask)
-        if prev is None or vk > prev[0]:
-            mask_best_ver[mask] = (vk, ver)
+    # Deduplicate candidate masks for (cur_key, open_mask), preferring newest version per mask.
+    cache_key = (cur_key, open_mask)
+    candidates = cand_cache.get(cache_key)
+    if candidates is None:
+        mask_best_ver: dict[int, tuple[tuple[int, int, int], str]] = {}
+        for vk, ver, mask in ver_masks:
+            if vk <= cur_key:
+                continue
+            if (open_mask & ~mask) == 0:
+                continue
+            prev = mask_best_ver.get(mask)
+            if prev is None or vk > prev[0]:
+                mask_best_ver[mask] = (vk, ver)
+        candidates = [
+            (open_mask & ~mask, mask & ~open_mask, vk, ver)
+            for mask, (vk, ver) in mask_best_ver.items()
+        ]
+        cand_cache[cache_key] = candidates
 
-    if not mask_best_ver:
+    if not candidates:
         return None
 
-    crit = dep["criticality"]
     best_score: float | None = None
     best_vk: tuple[int, int, int] | None = None
     best_ver: str | None = None
+    max_slot = _LOOKAHEAD_DAYS
 
-    for mask, (vk, ver) in mask_best_ver.items():
-        closed_mask = open_mask & ~mask
-        opened_mask = mask & ~open_mask
-        score = 0.0
+    for closed_mask, opened_mask, vk, ver in candidates:
+        unit_score = 0.0
 
         m = closed_mask
         while m:
             lsb = m & -m
             idx = lsb.bit_length() - 1
             m ^= lsb
-            exp = open_by_idx[idx]
-            adv = adv_objs[idx]
-            score += _exposure_horizon_avg(
-                crit,
-                adv["severity"],
-                exp["fix_by"],
-                adv_ef_cache[adv["advisory_id"]],
-                day,
-            )
+            unit_score += open_unit_by_idx[idx]
 
+        # Newly opened exposures always have fix_by = day + _band_days(sev) >= day + 7,
+        # so they are never overdue during [day, day + 6] (index _LOOKAHEAD_DAYS).
         m = opened_mask
         while m:
             lsb = m & -m
             idx = lsb.bit_length() - 1
             m ^= lsb
-            adv = adv_objs[idx]
-            new_fix_by = day + _band_days(adv["severity"])
-            score -= _exposure_horizon_avg(
-                crit,
-                adv["severity"],
-                new_fix_by,
-                adv_ef_cache[adv["advisory_id"]],
-                day,
-            )
+            unit_score -= adv_avgs[idx][max_slot]
 
         if (
             best_score is None
-            or score > best_score
-            or (score == best_score and vk < best_vk)
+            or unit_score > best_score
+            or (unit_score == best_score and vk < best_vk)
         ):
-            best_score = score
+            best_score = unit_score
             best_vk = vk
             best_ver = ver
 
     if best_ver is None or best_score is None:
         return None
-    return best_score, best_ver
+    return crit * best_score, best_ver
 
 
 def make_plan_policy(state, day: int, slots: int) -> list[dict]:
@@ -274,7 +292,9 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
     if not by_pair:
         return []
 
-    pkg_cache, adv_ef_cache = _precompute_packages(state, needed_pkgs, day)
+    pkg_cache = _precompute_packages(state, needed_pkgs, day)
+    vkey_cache: dict[str, tuple[int, int, int]] = {}
+    wait_mult: dict[int, float] = {}
 
     positive_picks: list[tuple[float, str, str, str]] = []
     fallback_picks: list[tuple[float, str, str, str]] = []
@@ -284,13 +304,22 @@ def make_plan(state, day: int, slots: int) -> list[dict]:
         cur_ver = dep["packages"].get(pkg)
         if cur_ver is None:
             continue
+        cur_key = vkey_cache.get(cur_ver)
+        if cur_key is None:
+            cur_key = vkey(cur_ver)
+            vkey_cache[cur_ver] = cur_key
         best = _best_upgrade_for_pair(
-            dep, cur_ver, exps, pkg_cache[pkg], adv_ef_cache, day
+            dep["criticality"], cur_key, exps, pkg_cache[pkg], day
         )
         if best is None:
             continue
         net_daily_score, best_ver = best
-        rank_score = net_daily_score * (dep_wait[dep_id] ** _WAIT_POWER)
+        w = dep_wait[dep_id]
+        wm = wait_mult.get(w)
+        if wm is None:
+            wm = w ** _WAIT_POWER
+            wait_mult[w] = wm
+        rank_score = net_daily_score * wm
         entry = (-rank_score, dep_id, pkg, best_ver)
         if rank_score > 0.0:
             positive_picks.append(entry)
