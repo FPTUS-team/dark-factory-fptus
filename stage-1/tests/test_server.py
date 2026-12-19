@@ -408,9 +408,31 @@ class TestServerBehavior(ServerTestBase):
     def test_check_order_401_403_404_422(self):
         self.assertEqual(self.reset()[0], 204)
 
-        # Unknown route or invalid id regex -> 404
+        # Unknown route or empty id segment -> 404
         self.assertEqual(self.request("GET", "/nope", token="tok-ops")[0], 404)
+        self.assertEqual(self.request("GET", "/deployments/")[0], 404)
+        self.assertEqual(self.request("POST", "/deployments//scans")[0], 404)
         self.assertEqual(self.request("GET", "/deployments/bad!id", token="tok-ops")[0], 404)
+
+        # Illegal-character path ids must still follow check order: 401 -> 403 -> 404
+        st, _, err, _ = self.request("POST", "/deployments/bad$id/scans", body={})
+        self.assertEqual(st, 401)
+        self.assertEqual(err["error"]["code"], "unauthenticated")
+
+        st, _, err, _ = self.request("POST", "/deployments/bad$id/changes", body={}, token="tok-scan")
+        self.assertEqual(st, 403)
+        self.assertEqual(err["error"]["code"], "forbidden")
+
+        st, _, err, _ = self.request("POST", "/deployments/bad$id/scans", body={}, token="tok-scan")
+        self.assertEqual(st, 404)
+        self.assertEqual(err["error"]["code"], "not_found")
+
+        st, _, _, _ = self.request("GET", "/advisories/bad$id")
+        self.assertEqual(st, 401)
+        st, _, _, _ = self.request("GET", "/advisories/bad$id", token="tok-feed")
+        self.assertEqual(st, 403)
+        st, _, _, _ = self.request("GET", "/advisories/bad$id", token="tok-ops")
+        self.assertEqual(st, 404)
 
         # (a) Missing/bad token -> 401 even when path id doesn't exist or role wouldn't match
         st, _, err, _ = self.request("GET", "/deployments/missing")
@@ -700,6 +722,29 @@ class TestServerBehavior(ServerTestBase):
         self.assertEqual(errors, [])
         self.assertEqual(len(statuses), 25)
         self.assertTrue(all(s == 201 for s in statuses), f"unexpected statuses: {statuses}")
+
+    def test_no_dns_lookup_on_bind_or_request(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("socket.getfqdn", side_effect=AssertionError("unexpected getfqdn")), \
+                 patch("socket.gethostbyaddr", side_effect=AssertionError("unexpected gethostbyaddr")):
+                server_obj = srv.make_server("127.0.0.1", 0, tmpdir)
+                self.assertEqual(server_obj.server_name, "localhost")
+                port = server_obj.server_address[1]
+                self.assertEqual(server_obj.server_port, port)
+                t = threading.Thread(target=server_obj.serve_forever, daemon=True)
+                t.start()
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/health")
+                    resp = conn.getresponse()
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(body, {"status": "ok"})
+                    conn.close()
+                finally:
+                    server_obj.shutdown()
+                    server_obj.server_close()
+                    t.join(timeout=5)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import socketserver
 import threading
 import urllib.parse
 
@@ -152,17 +153,17 @@ def _match_route(method: str, path: str) -> tuple[str, str | None] | None:
             return ("summary", None)
     elif len(parts) == 3:
         kind = parts[1]
-        raw_id = urllib.parse.unquote(parts[2])
-        if ID_RE.match(raw_id):
+        if parts[2]:
+            raw_id = urllib.parse.unquote(parts[2])
             if method == "GET" and kind == "advisories":
                 return ("advisory_get", raw_id)
             if method == "GET" and kind == "deployments":
                 return ("deployment_get", raw_id)
     elif len(parts) == 4:
         kind = parts[1]
-        raw_id = urllib.parse.unquote(parts[2])
         action = parts[3]
-        if ID_RE.match(raw_id):
+        if parts[2]:
+            raw_id = urllib.parse.unquote(parts[2])
             if method == "POST" and kind == "advisories" and action == "exploited":
                 return ("advisory_exploited", raw_id)
             if method == "POST" and kind == "deployments" and action == "scans":
@@ -465,10 +466,10 @@ class ExposureApp:
 
         # (c) Path ids
         if route.id_kind == "advisory":
-            if not self.state.advisory_exists(path_id):
+            if not path_id or not ID_RE.match(path_id) or not self.state.advisory_exists(path_id):
                 raise ApiError(404, "not_found", "advisory not found")
         elif route.id_kind == "deployment":
-            if not self.state.deployment_visible(path_id, caller):
+            if not path_id or not ID_RE.match(path_id) or not self.state.deployment_visible(path_id, caller):
                 raise ApiError(404, "not_found", "deployment not found")
 
         # Non-keyed reads
@@ -544,6 +545,11 @@ class ExposureHTTPServer(ThreadingHTTPServer):
         self.app = app
         super().__init__(server_address, RequestHandlerClass)
 
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = self.server_address[1]
+
     def server_close(self) -> None:
         try:
             super().server_close()
@@ -553,6 +559,9 @@ class ExposureHTTPServer(ThreadingHTTPServer):
 
 class ExposureHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def address_string(self) -> str:
+        return self.client_address[0]
 
     def log_message(self, format, *args) -> None:
         return
