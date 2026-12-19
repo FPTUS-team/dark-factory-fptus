@@ -264,15 +264,30 @@ def run_load(
         return released_ver
 
     # Build 3,000 releases (30 versions per package across 100 packages).
+    # Organize depth-3 dependency chains inside each ecosystem's 25 packages:
+    # 0->1->2->3, 4->5->6->7, 8->9->10->11, 12->13->14->15, 16->17->18 (14/25 = 56% non-leaf -> ~50%+ releases carry requires).
+    req_target_by_pk: dict[tuple[str, str], str] = {}
+    for eco in ECOSYSTEMS:
+        eco_pkgs = [p for e, p in packages if e == eco]
+        for start in (0, 4, 8, 12):
+            for offset in (0, 1, 2):
+                req_target_by_pk[(eco, eco_pkgs[start + offset])] = eco_pkgs[start + offset + 1]
+        req_target_by_pk[(eco, eco_pkgs[16])] = eco_pkgs[17]
+        req_target_by_pk[(eco, eco_pkgs[17])] = eco_pkgs[18]
+
     # Release version indices 0 and 1 on day 0 (200 releases); spread indices 2..29 across days 0..179.
-    releases_by_day: dict[int, list[tuple[str, str, str]]] = defaultdict(list)
+    releases_by_day: dict[int, list[tuple[str, str, str, list[dict]]]] = defaultdict(list)
+    releases_with_requires = 0
     for eco, pkg in packages:
         ladder = eco_ladders[eco][0]
-        releases_by_day[0].append((eco, pkg, ladder[0]))
-        releases_by_day[0].append((eco, pkg, ladder[1]))
-        for v in range(2, 30):
-            day = rng.randint(0, 179)
-            releases_by_day[day].append((eco, pkg, ladder[v]))
+        target_pkg = req_target_by_pk.get((eco, pkg))
+        for v in range(30):
+            day = 0 if v < 2 else rng.randint(0, 179)
+            reqs: list[dict] = []
+            if target_pkg is not None:
+                reqs.append({"package": target_pkg, "range": {"introduced": ladder[0], "fixed": None}})
+                releases_with_requires += 1
+            releases_by_day[day].append((eco, pkg, ladder[v], reqs))
 
     # Pre-build 600 advisories spread across 180 days (days 0..179)
     advisories_by_day: dict[int, list[dict]] = defaultdict(list)
@@ -351,11 +366,13 @@ def run_load(
 
     for day in range(180):
         # Releases for this day
-        for eco, pkg, ver in releases_by_day.get(day, ()):
+        for eco, pkg, ver, reqs in releases_by_day.get(day, ()):
             body = {"package": pkg, "version": ver, "day": day}
             if eco != "plain" or rng.random() < 0.7:
                 body["ecosystem"] = eco
-            do_keyed(
+            if reqs:
+                body["requires"] = reqs
+            st_rel, raw_rel = do_keyed(
                 "POST /releases",
                 "POST",
                 "/releases",
@@ -364,6 +381,10 @@ def run_load(
                 (201,),
                 "rel",
             )
+            if st_rel == 201:
+                rel_obj = json.loads(raw_rel.decode("utf-8"))["release"]
+                if "requires" not in rel_obj:
+                    metrics.unexpected.append(f"POST /releases: missing 'requires' field for {eco} {pkg} {ver}")
             released_by_pk[(eco, pkg)].append(ver)
 
         # Yanks: every 5th day after day 10, yank one not-yet-yanked release (index >= 1)
@@ -515,6 +536,18 @@ def run_load(
         last_summary_status = st
         last_summary_raw = raw
 
+        # Historical as_of reads every day (exercising /exposures, /summary, and /deployments/{id})
+        ao_day = rng.randint(0, day)
+        ao_dep = dep_ids[day % len(dep_ids)]
+        st, _, dt = pool.request("GET", f"/exposures?as_of={ao_day}&limit=50", headers=ops_headers)
+        metrics.record("GET /exposures?as_of", st, (200,), dt)
+        st, ao_sum_raw, dt = pool.request("GET", f"/summary?as_of={ao_day}", headers=ops_headers)
+        metrics.record("GET /summary?as_of", st, (200,), dt)
+        if st == 200 and json.loads(ao_sum_raw.decode("utf-8")).get("day") != ao_day:
+            metrics.unexpected.append(f"GET /summary?as_of={ao_day}: returned wrong day")
+        st, _, dt = pool.request("GET", f"/deployments/{ao_dep}?as_of={ao_day}", headers=ops_headers)
+        metrics.record("GET /deployments/{id}?as_of", st, (200,), dt)
+
         # Bursts of 50 concurrent requests (mixed reads, keyed writes, and exact retries)
         if day in burst_days:
             burst_tasks: list[tuple[str, str, str, dict[str, str], dict | None, int, bytes | None]] = []
@@ -603,6 +636,15 @@ def run_load(
     last_summary_status = st
     last_summary_raw = raw
 
+    # Explicit end-of-quarter as_of reads on day 0 and day 179
+    for ao_target in (0, 179):
+        st, _, dt = pool.request("GET", f"/exposures?as_of={ao_target}&limit=500", headers=ops_headers)
+        metrics.record(f"GET /exposures?as_of={ao_target}", st, (200,), dt)
+        st, _, dt = pool.request("GET", f"/summary?as_of={ao_target}", headers=ops_headers)
+        metrics.record(f"GET /summary?as_of={ao_target}", st, (200,), dt)
+        st, _, dt = pool.request("GET", f"/deployments/{dep_ids[0]}?as_of={ao_target}", headers=ops_headers)
+        metrics.record(f"GET /deployments/{{id}}?as_of={ao_target}", st, (200,), dt)
+
     # Dashboard check
     dash_st, dash_raw, dash_dt = pool.request("GET", "/dashboard")
     metrics.record("GET /dashboard", dash_st, (200,), dash_dt)
@@ -642,6 +684,7 @@ def run_load(
         "sample_retries": sample_retries,
         "yanked_count": yanked_count,
         "freeze_count": freeze_count,
+        "releases_with_requires": releases_with_requires,
     }
 
 
@@ -836,7 +879,7 @@ def report_and_check(
     imp_res: dict | None = None,
     restart_info: dict | None = None,
 ) -> int:
-    print(f"\nWorkload summary: yanks={load_res['yanked_count']} freezes={load_res['freeze_count']}")
+    print(f"\nWorkload summary: yanks={load_res['yanked_count']} freezes={load_res['freeze_count']} releases_with_requires={load_res.get('releases_with_requires', 0)}")
     print("\n=== Per-Route Latency Report ===")
     print(f"{'Route':<46} {'Count':>7} {'Avg(ms)':>10} {'p99(ms)':>10} {'Max(ms)':>10}")
     print("-" * 87)
@@ -890,7 +933,7 @@ def report_and_check(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Exposure Stage 2 load and restart benchmark.")
+    parser = argparse.ArgumentParser(description="Exposure Stage 3 load and restart benchmark.")
     parser.add_argument(
         "--base-url",
         default=os.environ.get("BASE_URL", "http://127.0.0.1:8080"),
@@ -907,7 +950,7 @@ def main() -> int:
         action="store_true",
         help="Run full load + docker kill -s KILL + docker start restart check using Docker",
     )
-    parser.add_argument("--image", default="exposure-s2", help="Docker image tag for --docker mode")
+    parser.add_argument("--image", default="exposure-s3", help="Docker image tag for --docker mode")
     parser.add_argument("--no-build", action="store_true", help="Skip docker build in --docker mode")
     parser.add_argument("--port", type=int, default=18080, help="Host/container port in --docker mode")
     args = parser.parse_args()

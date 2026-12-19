@@ -652,7 +652,7 @@ class TestServerBehavior(ServerTestBase):
 
         st_exp, _, exported, _ = self.request("GET", "/_test/export")
         self.assertEqual(st_exp, 200)
-        self.assertEqual(exported["format"], "exposure-export/2")
+        self.assertEqual(exported["format"], "exposure-export/3")
         self.assertIn("mac", exported)
 
         # Reset to empty-ish different tokens
@@ -935,10 +935,10 @@ class TestServerBehavior(ServerTestBase):
             self.assertEqual(body_rep, s1_key_entry["response"])
             self.assertNotIn("ecosystem", body_rep["release"])
 
-            # Re-exporting from stage-2 produces exposure-export/2
-            st_exp, _, exp2, _ = self.request("GET", "/_test/export")
+            # Re-exporting from stage-3 produces exposure-export/3
+            st_exp, _, exp3, _ = self.request("GET", "/_test/export")
             self.assertEqual(st_exp, 200)
-            self.assertEqual(exp2["format"], "exposure-export/2")
+            self.assertEqual(exp3["format"], "exposure-export/3")
 
     def test_stage1_export_import_end_to_end(self):
         stage1_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "stage-1"))
@@ -1003,6 +1003,195 @@ class TestServerBehavior(ServerTestBase):
             self.assertEqual(st_rep, 201)
             self.assertEqual(rel_rep, s1_result["release_resp"])
             self.assertNotIn("ecosystem", rel_rep["release"])
+            self.assertNotIn("requires", rel_rep["release"])
+            if hasattr(srv.State, "from_stage2_dict"):
+                self.assertEqual(self.request("GET", "/summary?as_of=1", token="tok-o")[0], 422)
+                st_f, _, sum_f, _ = self.request("GET", "/summary?as_of=2", token="tok-o")
+                self.assertEqual(st_f, 200)
+                self.assertEqual(sum_f, s1_result["summary"])
+
+    @unittest.skipUnless(hasattr(srv.State, "from_stage2_dict"), "waiting for Stage 3 domain.py")
+    def test_stage2_export_import_end_to_end(self):
+        stage2_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "stage-2"))
+        import subprocess
+        with tempfile.TemporaryDirectory() as s2_data:
+            env = dict(os.environ, PORT="0", DATA_DIR=s2_data)
+            driver = (
+                "import http.client, json, threading, app.server as s2\n"
+                "srv = s2.make_server('127.0.0.1', 0, " + repr(s2_data) + ")\n"
+                "port = srv.server_port\n"
+                "t = threading.Thread(target=srv.serve_forever, daemon=True)\n"
+                "t.start()\n"
+                "def req(m, p, b=None, tok=None, k=None):\n"
+                "    c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)\n"
+                "    h = {}\n"
+                "    if tok: h['Authorization'] = f'Bearer {tok}'\n"
+                "    if k: h['Idempotency-Key'] = k\n"
+                "    pl = b'' if b is None else json.dumps(b).encode()\n"
+                "    if pl: h['Content-Type'] = 'application/json'\n"
+                "    c.request(m, p, body=pl or None, headers=h)\n"
+                "    r = c.getresponse(); d = r.read(); c.close()\n"
+                "    return r.status, (json.loads(d) if d else None)\n"
+                "assert req('POST', '/_test/reset', {'teams':[{'team_id':'t1','token':'tok-t1'}],"
+                "'deployments':[{'deployment_id':'d1','team_id':'t1','criticality':3,'windows':[0,1]}],"
+                "'feed_token':'tok-f','scanner_token':'tok-s','ops_token':'tok-o'})[0] == 204\n"
+                "st_r, rel = req('POST', '/releases', {'ecosystem':'wren','package':'libz','version':'1.0.0','day':1}, 'tok-f', 'r2-1')\n"
+                "assert st_r == 201\n"
+                "assert req('POST', '/advisories', {'advisory_id':'A1','ecosystem':'wren','package':'libz','ranges':[{'introduced':None,'fixed':'2.0.0'}],'severity':80,'likelihood':100,'day':1}, 'tok-f', 'a2-1')[0] == 201\n"
+                "assert req('POST', '/deployments/d1/scans', {'day':4,'packages':[{'ecosystem':'wren','package':'libz','version':'1.0.0+b1'}]}, 'tok-s', 'sc2-1')[0] == 200\n"
+                "_, summary = req('GET', '/summary', tok='tok-o')\n"
+                "_, exported = req('GET', '/_test/export')\n"
+                "srv.shutdown(); srv.server_close(); t.join(5)\n"
+                "print(json.dumps({'summary': summary, 'release_resp': rel, 'exported': exported}))\n"
+            )
+            raw_out = subprocess.check_output(
+                [sys.executable, "-c", driver],
+                cwd=stage2_dir,
+                env=env,
+                text=True,
+            )
+            s2_result = json.loads(raw_out)
+            exported = s2_result["exported"]
+            self.assertEqual(exported["format"], "exposure-export/2")
+
+            # Tampered /2 import rejected with 422 and leaves state unchanged
+            self.assertEqual(self.reset()[0], 204)
+            bad = copy.deepcopy(exported)
+            bad["state"]["high_day"] = 99
+            self.assertEqual(self.request("POST", "/_test/import", body=bad)[0], 422)
+            self.assertEqual(self.request("GET", "/summary", token="tok-ops")[2]["day"], 0)
+
+            # Valid /2 import restores state with history_floor=4
+            self.assertEqual(self.request("POST", "/_test/import", body=exported)[0], 204)
+            st_sum, _, s3_sum, _ = self.request("GET", "/summary", token="tok-o")
+            self.assertEqual(st_sum, 200)
+            self.assertEqual(s3_sum, s2_result["summary"])
+
+            # as_of below floor (4) -> 422 on all three routes; at floor (4) -> 200
+            for path in ("/summary", "/exposures", "/deployments/d1"):
+                self.assertEqual(self.request("GET", f"{path}?as_of=3", token="tok-o")[0], 422)
+                self.assertEqual(self.request("GET", f"{path}?as_of=4", token="tok-o")[0], 200)
+                self.assertEqual(self.request("GET", f"{path}?as_of=5", token="tok-o")[0], 422)
+                self.assertEqual(self.request("GET", f"{path}?as_of=abc", token="tok-o")[0], 422)
+
+            # Exact replay of stored Stage-2 release response (no 'requires' key)
+            st_rep, _, rel_rep, _ = self.request(
+                "POST", "/releases",
+                body={"ecosystem": "wren", "package": "libz", "version": "1.0.0", "day": 1},
+                token="tok-f",
+                idem_key="r2-1",
+            )
+            self.assertEqual(st_rep, 201)
+            self.assertEqual(rel_rep, s2_result["release_resp"])
+            self.assertNotIn("requires", rel_rep["release"])
+
+            # Re-exporting produces exposure-export/3
+            st_e3, _, exp3, _ = self.request("GET", "/_test/export")
+            self.assertEqual(st_e3, 200)
+            self.assertEqual(exp3["format"], "exposure-export/3")
+
+    @unittest.skipUnless(hasattr(srv.State, "from_stage2_dict"), "waiting for Stage 3 domain.py")
+    def test_as_of_routes_and_journal_replay(self):
+        self.assertEqual(self.reset()[0], 204)
+        # Day 0: release libz 1.0.0, api 1.0.0 (requires libz), advisory A1 (<2.0.0), scan d1
+        st, _, r1, _ = self.request(
+            "POST", "/releases",
+            body={"ecosystem": "wren", "package": "libz", "version": "1.0.0", "day": 0},
+            token="tok-feed", idem_key="ao-r1",
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(r1["release"]["requires"], [])
+        st, _, r2, _ = self.request(
+            "POST", "/releases",
+            body={
+                "ecosystem": "wren", "package": "api", "version": "1.0.0", "day": 0,
+                "requires": [{"package": "libz", "range": {"introduced": "1.0.0", "fixed": "2.0.0"}}],
+            },
+            token="tok-feed", idem_key="ao-r2",
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(len(r2["release"]["requires"]), 1)
+        self.assertEqual(
+            self.request(
+                "POST", "/advisories",
+                body={
+                    "advisory_id": "A1", "ecosystem": "wren", "package": "libz",
+                    "ranges": [{"introduced": None, "fixed": "2.0.0"}],
+                    "severity": 80, "likelihood": 100, "day": 0,
+                },
+                token="tok-feed", idem_key="ao-a1",
+            )[0],
+            201,
+        )
+        self.assertEqual(
+            self.request(
+                "POST", "/deployments/d1/scans",
+                body={
+                    "day": 1,
+                    "packages": [
+                        {"ecosystem": "wren", "package": "api", "version": "1.0.0"},
+                        {"ecosystem": "wren", "package": "libz", "version": "1.0.0"},
+                    ],
+                },
+                token="tok-scan", idem_key="ao-s1",
+            )[0],
+            200,
+        )
+        # Day 2: change d1 criticality from 3 -> 5
+        self.assertEqual(
+            self.request(
+                "POST", "/deployments/d1/changes",
+                body={"day": 2, "criticality": 5},
+                token="tok-ops", idem_key="ao-c1",
+            )[0],
+            200,
+        )
+        # Day 3: release 2.0.0 and scan fixing d1
+        self.assertEqual(
+            self.request(
+                "POST", "/releases",
+                body={"ecosystem": "wren", "package": "libz", "version": "2.0.0", "day": 3},
+                token="tok-feed", idem_key="ao-r3",
+            )[0],
+            201,
+        )
+        self.assertEqual(
+            self.request(
+                "POST", "/deployments/d1/scans",
+                body={"day": 3, "packages": [{"ecosystem": "wren", "package": "libz", "version": "2.0.0"}]},
+                token="tok-scan", idem_key="ao-s2",
+            )[0],
+            200,
+        )
+
+        # Validation: out of range, non-integer, empty
+        for path in ("/summary", "/exposures", "/deployments/d1"):
+            for bad in ("-1", "4", "abc", "", "1.5"):
+                self.assertEqual(self.request("GET", f"{path}?as_of={bad}", token="tok-ops")[0], 422)
+
+        def snapshot_as_of():
+            out = {}
+            for d in (0, 1, 2, 3):
+                out[d] = {
+                    "summary": self.request("GET", f"/summary?as_of={d}", token="tok-ops")[2],
+                    "exposures": self.request("GET", f"/exposures?as_of={d}", token="tok-ops")[2],
+                    "d1": self.request("GET", f"/deployments/d1?as_of={d}", token="tok-ops")[2],
+                }
+            return out
+
+        before = snapshot_as_of()
+        self.assertEqual(before[0]["summary"]["open_exposures"], 0)
+        self.assertEqual(before[1]["summary"]["open_exposures"], 1)
+        self.assertEqual(before[1]["exposures"]["exposures"][0]["via"], ["api"])
+        self.assertEqual(before[1]["d1"]["deployment"]["criticality"], 3)
+        self.assertEqual(before[2]["d1"]["deployment"]["criticality"], 5)
+        self.assertEqual(before[3]["summary"]["open_exposures"], 0)
+
+        # Restart and verify journal replay rebuilt identical history across all days
+        self.stop_server()
+        self.start_server()
+        after = snapshot_as_of()
+        self.assertEqual(after, before)
 
 
 if __name__ == "__main__":

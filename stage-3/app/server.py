@@ -16,7 +16,8 @@ from app.domain import State
 from app.errors import ApiError
 
 ID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,64}\Z")
-EXPORT_FORMAT = "exposure-export/2"
+EXPORT_FORMAT = "exposure-export/3"
+STAGE2_EXPORT_FORMAT = "exposure-export/2"
 STAGE1_EXPORT_FORMAT = "exposure-export/1"
 EXPORT_HMAC_SECRET = b"exposure-stage1-export-hmac-secret-v1"
 COMPACTION_THRESHOLD = 1000
@@ -445,7 +446,7 @@ class ExposureApp:
             doc = _parse_json_object(raw_body)
             if set(doc.keys()) != _EXPORT_DOC_KEYS:
                 raise ApiError(422, "validation_failed", "invalid export document shape")
-            if doc["format"] not in (EXPORT_FORMAT, STAGE1_EXPORT_FORMAT) or not isinstance(doc["state"], dict) or not isinstance(doc["keys"], list):
+            if doc["format"] not in (EXPORT_FORMAT, STAGE2_EXPORT_FORMAT, STAGE1_EXPORT_FORMAT) or not isinstance(doc["state"], dict) or not isinstance(doc["keys"], list):
                 raise ApiError(422, "validation_failed", "invalid export document fields")
             if not isinstance(doc["mac"], str):
                 raise ApiError(422, "validation_failed", "invalid export mac")
@@ -465,6 +466,8 @@ class ExposureApp:
             try:
                 if doc["format"] == STAGE1_EXPORT_FORMAT:
                     new_state = State.from_stage1_dict(doc["state"])
+                elif doc["format"] == STAGE2_EXPORT_FORMAT:
+                    new_state = State.from_stage2_dict(doc["state"])
                 else:
                     new_state = State.from_dict(doc["state"])
             except (ApiError, KeyError, TypeError, ValueError) as exc:
@@ -507,13 +510,13 @@ class ExposureApp:
         if not route.keyed:
             if route_name == "advisory_get":
                 return 200, self.state.get_advisory(path_id)
+            query = dict(urllib.parse.parse_qsl(raw_query, keep_blank_values=True))
             if route_name == "deployment_get":
-                return 200, self.state.get_deployment(path_id)
+                return 200, self.state.get_deployment(path_id, query)
             if route_name == "exposures":
-                query = dict(urllib.parse.parse_qsl(raw_query, keep_blank_values=True))
                 return 200, self.state.list_exposures(caller, query)
             if route_name == "summary":
-                return 200, self.state.summary()
+                return 200, self.state.summary(query)
             raise RuntimeError(f"Unhandled read route: {route_name}")
 
         # (d) Body + Idempotency-Key
