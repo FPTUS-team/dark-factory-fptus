@@ -572,7 +572,7 @@ class TestServerBehavior(ServerTestBase):
         st_dep, _, dep_body, _ = self.request("GET", "/deployments/d1", token="tok-t1")
         self.assertEqual(st_dep, 200)
         self.assertEqual(dep_body["deployment"]["last_scan_day"], 10)
-        self.assertEqual(dep_body["deployment"]["packages"], [{"package": "libz", "version": "1.0.0"}])
+        self.assertEqual(dep_body["deployment"]["packages"], [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}])
 
         st_sum, _, sum_body, _ = self.request("GET", "/summary", token="tok-ops")
         self.assertEqual(st_sum, 200)
@@ -652,7 +652,7 @@ class TestServerBehavior(ServerTestBase):
 
         st_exp, _, exported, _ = self.request("GET", "/_test/export")
         self.assertEqual(st_exp, 200)
-        self.assertEqual(exported["format"], "exposure-export/1")
+        self.assertEqual(exported["format"], "exposure-export/2")
         self.assertIn("mac", exported)
 
         # Reset to empty-ish different tokens
@@ -745,6 +745,264 @@ class TestServerBehavior(ServerTestBase):
                     server_obj.shutdown()
                     server_obj.server_close()
                     t.join(timeout=5)
+
+    def test_dashboard_endpoint(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/dashboard")
+        resp = conn.getresponse()
+        raw = resp.read()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Content-Type"), "text/html; charset=utf-8")
+        html = raw.decode("utf-8")
+        conn.close()
+
+        # Required data-testids from spec
+        for tid in (
+            "dashboard-token",
+            "dashboard-open",
+            "dashboard-refresh",
+            "dashboard-error",
+            "summary-day",
+            "summary-open-exposures",
+            "summary-overdue",
+            "summary-exploited-open",
+            "summary-risk",
+            "exposures-ecosystem",
+            "exposures",
+        ):
+            self.assertIn(f'data-testid="{tid}"', html)
+
+        # Must contain all 5 select option values and no external host references
+        for opt in ('value=""', 'value="plain"', 'value="wren"', 'value="heron"', 'value="crane"'):
+            self.assertIn(opt, html)
+        self.assertNotIn("http://", html)
+        self.assertNotIn("https://", html)
+        self.assertNotIn("src=\"//", html)
+        self.assertNotIn("href=\"//", html)
+
+        # HEAD returns 200 with HTML header and empty body; POST returns 404
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("HEAD", "/dashboard")
+        hresp = conn.getresponse()
+        hbody = hresp.read()
+        self.assertEqual(hresp.status, 200)
+        self.assertEqual(hresp.getheader("Content-Type"), "text/html; charset=utf-8")
+        self.assertEqual(hbody, b"")
+        conn.close()
+
+        st_post, _, _, _ = self.request("POST", "/dashboard", body={})
+        self.assertEqual(st_post, 404)
+
+    def test_yanks_and_freezes_server_contract(self):
+        self.assertEqual(self.reset()[0], 204)
+        calls = []
+
+        def fake_validate_yank(st_self, body):
+            if "version" not in body:
+                raise ApiError(422, "validation_failed", "missing version")
+
+        def fake_apply_yank(st_self, body):
+            calls.append(("yank", body["version"]))
+            return 200, {"yank": {"ecosystem": body.get("ecosystem", "plain"), "package": body["package"], "version": body["version"], "day": body["day"]}}
+
+        def fake_validate_freeze(st_self, body):
+            if body.get("until", -1) < body.get("from", 0):
+                raise ApiError(422, "validation_failed", "until < from")
+
+        def fake_apply_freeze(st_self, caller, body):
+            calls.append(("freeze", caller, body["deployment_id"]))
+            if caller.startswith("team:") and body["deployment_id"] != "d1":
+                raise ApiError(404, "not_found", "deployment not found")
+            return 201, {"freeze": {"deployment_id": body["deployment_id"], "from": body["from"], "until": body["until"], "day": body["day"]}}
+
+        with patch.object(srv.State, "validate_yank", fake_validate_yank, create=True), \
+             patch.object(srv.State, "apply_yank", fake_apply_yank, create=True), \
+             patch.object(srv.State, "validate_freeze", fake_validate_freeze, create=True), \
+             patch.object(srv.State, "apply_freeze", fake_apply_freeze, create=True):
+            # POST /yanks: 401 -> 403 -> 422 -> 200 -> idempotent replay
+            self.assertEqual(self.request("POST", "/yanks", body={})[0], 401)
+            self.assertEqual(self.request("POST", "/yanks", body={}, token="tok-ops")[0], 403)
+            self.assertEqual(
+                self.request("POST", "/yanks", body={"package": "libz", "day": 2}, token="tok-feed", idem_key="yk-bad")[0],
+                422,
+            )
+            st, _, body, _ = self.request(
+                "POST", "/yanks",
+                body={"ecosystem": "heron", "package": "libz", "version": "2.0.0", "day": 2},
+                token="tok-feed",
+                idem_key="yk-1",
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(body["yank"]["version"], "2.0.0")
+            # Replay doesn't re-invoke apply_yank
+            st_rep, _, body_rep, _ = self.request(
+                "POST", "/yanks",
+                body={"ecosystem": "heron", "package": "libz", "version": "2.0.0", "day": 2},
+                token="tok-feed",
+                idem_key="yk-1",
+            )
+            self.assertEqual(st_rep, 200)
+            self.assertEqual(body_rep, body)
+            self.assertEqual(len([c for c in calls if c[0] == "yank"]), 1)
+
+            # POST /freezes: 401 -> 403 -> 422 -> 409 stale_time -> 404 from applier -> 201 + replay
+            self.assertEqual(self.request("POST", "/freezes", body={})[0], 401)
+            self.assertEqual(self.request("POST", "/freezes", body={}, token="tok-feed")[0], 403)
+            self.assertEqual(self.request("POST", "/freezes", body={}, token="tok-scan")[0], 403)
+            self.assertEqual(
+                self.request("POST", "/freezes", body={"deployment_id": "d1", "from": 5, "until": 4, "day": 2}, token="tok-t1", idem_key="fr-bad")[0],
+                422,
+            )
+            # stale_time before applier's 404 check
+            st_stale, _, err_stale, _ = self.request(
+                "POST", "/freezes",
+                body={"deployment_id": "d2", "from": 1, "until": 2, "day": 1},
+                token="tok-t1",
+                idem_key="fr-stale",
+            )
+            self.assertEqual(st_stale, 409)
+            self.assertEqual(err_stale["error"]["code"], "stale_time")
+
+            # Another team's deployment -> 404 raised by applier with caller='team:t1'
+            st_404, _, err_404, _ = self.request(
+                "POST", "/freezes",
+                body={"deployment_id": "d2", "from": 3, "until": 4, "day": 2},
+                token="tok-t1",
+                idem_key="fr-404",
+            )
+            self.assertEqual(st_404, 404)
+            self.assertEqual(err_404["error"]["code"], "not_found")
+            self.assertIn(("freeze", "team:t1", "d2"), calls)
+
+            # Own deployment succeeds with 201
+            st_ok, _, body_ok, _ = self.request(
+                "POST", "/freezes",
+                body={"deployment_id": "d1", "from": 3, "until": 5, "day": 3},
+                token="tok-t1",
+                idem_key="fr-ok",
+            )
+            self.assertEqual(st_ok, 201)
+            self.assertEqual(body_ok["freeze"]["deployment_id"], "d1")
+
+            # Restart and confirm journal replay passes caller to apply_freeze cleanly
+            self.stop_server()
+            calls.clear()
+            self.start_server()
+            self.assertTrue(any(c[0] == "freeze" and c[1] == "team:t1" for c in calls))
+
+    def test_import_stage1_export_contract(self):
+        self.assertEqual(self.reset()[0], 204)
+        # Build a valid stage-1 exposure-export/1 document using stage-1 HMAC secret
+        s1_state_dict = self.server.app.state.to_dict()
+        s1_state_dict["high_day"] = 6
+        s1_key_entry = {
+            "caller": "feed",
+            "key": "s1-rel-1",
+            "method": "POST",
+            "path": "/releases",
+            "canon_body": '{"day":6,"package":"libz","version":"1.0.0"}',
+            "status": 201,
+            "response": {"release": {"package": "libz", "version": "1.0.0", "day": 6}},
+        }
+        payload = {"format": "exposure-export/1", "state": s1_state_dict, "keys": [s1_key_entry]}
+        s1_doc = dict(payload)
+        s1_doc["mac"] = srv._compute_export_mac(payload)
+
+        converted = []
+
+        def fake_from_stage1_dict(cls, d):
+            converted.append(d)
+            return cls.from_dict(d)
+
+        with patch.object(srv.State, "from_stage1_dict", classmethod(fake_from_stage1_dict), create=True):
+            # Tampered stage-1 MAC rejected with 422 and changes nothing
+            bad_s1 = copy.deepcopy(s1_doc)
+            bad_s1["state"]["high_day"] = 99
+            self.assertEqual(self.request("POST", "/_test/import", body=bad_s1)[0], 422)
+            self.assertEqual(self.request("GET", "/summary", token="tok-ops")[2]["day"], 0)
+
+            # Valid stage-1 import succeeds and preserves exact stage-1 response
+            self.assertEqual(self.request("POST", "/_test/import", body=s1_doc)[0], 204)
+            self.assertEqual(len(converted), 1)
+            self.assertEqual(self.request("GET", "/summary", token="tok-ops")[2]["day"], 6)
+            st_rep, _, body_rep, _ = self.request(
+                "POST", "/releases",
+                body={"package": "libz", "version": "1.0.0", "day": 6},
+                token="tok-feed",
+                idem_key="s1-rel-1",
+            )
+            self.assertEqual(st_rep, 201)
+            self.assertEqual(body_rep, s1_key_entry["response"])
+            self.assertNotIn("ecosystem", body_rep["release"])
+
+            # Re-exporting from stage-2 produces exposure-export/2
+            st_exp, _, exp2, _ = self.request("GET", "/_test/export")
+            self.assertEqual(st_exp, 200)
+            self.assertEqual(exp2["format"], "exposure-export/2")
+
+    def test_stage1_export_import_end_to_end(self):
+        stage1_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "stage-1"))
+        import subprocess
+        with tempfile.TemporaryDirectory() as s1_data:
+            env = dict(os.environ, PORT="0", DATA_DIR=s1_data)
+            # Start real stage-1 server on an ephemeral port and run a quick script against it
+            driver = (
+                "import http.client, json, threading, app.server as s1\n"
+                "srv = s1.make_server('127.0.0.1', 0, " + repr(s1_data) + ")\n"
+                "port = srv.server_port\n"
+                "t = threading.Thread(target=srv.serve_forever, daemon=True)\n"
+                "t.start()\n"
+                "def req(m, p, b=None, tok=None, k=None):\n"
+                "    c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)\n"
+                "    h = {}\n"
+                "    if tok: h['Authorization'] = f'Bearer {tok}'\n"
+                "    if k: h['Idempotency-Key'] = k\n"
+                "    pl = b'' if b is None else json.dumps(b).encode()\n"
+                "    if pl: h['Content-Type'] = 'application/json'\n"
+                "    c.request(m, p, body=pl or None, headers=h)\n"
+                "    r = c.getresponse(); d = r.read(); c.close()\n"
+                "    return r.status, (json.loads(d) if d else None)\n"
+                "assert req('POST', '/_test/reset', {'teams':[{'team_id':'t1','token':'tok-t1'}],"
+                "'deployments':[{'deployment_id':'d1','team_id':'t1','criticality':3,'windows':[0,1]}],"
+                "'feed_token':'tok-f','scanner_token':'tok-s','ops_token':'tok-o'})[0] == 204\n"
+                "st_r, rel = req('POST', '/releases', {'package':'libz','version':'1.0.0','day':1}, 'tok-f', 'r1')\n"
+                "assert st_r == 201\n"
+                "assert req('POST', '/advisories', {'advisory_id':'A1','package':'libz','ranges':[{'introduced':None,'fixed':'2.0.0'}],'severity':80,'likelihood':100,'day':1}, 'tok-f', 'a1')[0] == 201\n"
+                "assert req('POST', '/deployments/d1/scans', {'day':2,'packages':[{'package':'libz','version':'1.0.0'}]}, 'tok-s', 'sc1')[0] == 200\n"
+                "_, summary = req('GET', '/summary', tok='tok-o')\n"
+                "_, exported = req('GET', '/_test/export')\n"
+                "srv.shutdown(); srv.server_close(); t.join(5)\n"
+                "print(json.dumps({'summary': summary, 'release_resp': rel, 'exported': exported}))\n"
+            )
+            raw_out = subprocess.check_output(
+                [sys.executable, "-c", driver],
+                cwd=stage1_dir,
+                env=env,
+                text=True,
+            )
+            s1_result = json.loads(raw_out)
+            exported = s1_result["exported"]
+            self.assertEqual(exported["format"], "exposure-export/1")
+
+            self.assertEqual(self.request("POST", "/_test/import", body=exported)[0], 204)
+            st_sum, _, s2_sum, _ = self.request("GET", "/summary", token="tok-o")
+            self.assertEqual(st_sum, 200)
+            self.assertEqual(s2_sum, s1_result["summary"])
+
+            st_exps, _, exps_body, _ = self.request("GET", "/exposures", token="tok-o")
+            self.assertEqual(st_exps, 200)
+            self.assertEqual(len(exps_body["exposures"]), 1)
+            self.assertEqual(exps_body["exposures"][0]["ecosystem"], "plain")
+
+            st_rep, _, rel_rep, _ = self.request(
+                "POST", "/releases",
+                body={"package": "libz", "version": "1.0.0", "day": 1},
+                token="tok-f",
+                idem_key="r1",
+            )
+            self.assertEqual(st_rep, 201)
+            self.assertEqual(rel_rep, s1_result["release_resp"])
+            self.assertNotIn("ecosystem", rel_rep["release"])
 
 
 if __name__ == "__main__":

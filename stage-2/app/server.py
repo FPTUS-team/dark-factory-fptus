@@ -16,9 +16,11 @@ from app.domain import State
 from app.errors import ApiError
 
 ID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,64}\Z")
-EXPORT_FORMAT = "exposure-export/1"
+EXPORT_FORMAT = "exposure-export/2"
+STAGE1_EXPORT_FORMAT = "exposure-export/1"
 EXPORT_HMAC_SECRET = b"exposure-stage1-export-hmac-secret-v1"
 COMPACTION_THRESHOLD = 1000
+DASHBOARD_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
 
 _EXPORT_DOC_KEYS = frozenset({"format", "state", "keys", "mac"})
 _KEY_ENTRY_FIELDS = frozenset({"caller", "key", "method", "path", "canon_body", "status", "response"})
@@ -114,12 +116,14 @@ class RouteSpec:
 _AUTH_ROUTES = {
     "tokens": RouteSpec("tokens", frozenset({"ops"}), keyed=True),
     "releases": RouteSpec("releases", frozenset({"feed"}), keyed=True),
+    "yanks": RouteSpec("yanks", frozenset({"feed"}), keyed=True),
     "advisories": RouteSpec("advisories", frozenset({"feed"}), keyed=True),
     "advisory_exploited": RouteSpec("advisory_exploited", frozenset({"feed"}), id_kind="advisory", keyed=True),
     "advisory_get": RouteSpec("advisory_get", frozenset({"ops"}), id_kind="advisory"),
     "deployment_scans": RouteSpec("deployment_scans", frozenset({"scanner"}), id_kind="deployment", keyed=True),
     "deployment_get": RouteSpec("deployment_get", frozenset({"team", "ops"}), id_kind="deployment"),
     "deployment_changes": RouteSpec("deployment_changes", frozenset({"ops"}), id_kind="deployment", keyed=True),
+    "freezes": RouteSpec("freezes", frozenset({"team", "ops"}), keyed=True),
     "exposures": RouteSpec("exposures", frozenset({"team", "ops"})),
     "plans": RouteSpec("plans", frozenset({"ops"}), keyed=True),
     "summary": RouteSpec("summary", frozenset({"ops"})),
@@ -143,8 +147,12 @@ def _match_route(method: str, path: str) -> tuple[str, str | None] | None:
             return ("tokens", None)
         if method == "POST" and seg == "releases":
             return ("releases", None)
+        if method == "POST" and seg == "yanks":
+            return ("yanks", None)
         if method == "POST" and seg == "advisories":
             return ("advisories", None)
+        if method == "POST" and seg == "freezes":
+            return ("freezes", None)
         if method == "GET" and seg == "exposures":
             return ("exposures", None)
         if method == "POST" and seg == "plans":
@@ -178,6 +186,8 @@ def _validate_keyed_body(route_name: str, state: State, body: dict) -> None:
         state.validate_token(body)
     elif route_name == "releases":
         state.validate_release(body)
+    elif route_name == "yanks":
+        state.validate_yank(body)
     elif route_name == "advisories":
         state.validate_advisory(body)
     elif route_name == "advisory_exploited":
@@ -186,17 +196,23 @@ def _validate_keyed_body(route_name: str, state: State, body: dict) -> None:
         state.validate_scan(body)
     elif route_name == "deployment_changes":
         state.validate_change(body)
+    elif route_name == "freezes":
+        state.validate_freeze(body)
     elif route_name == "plans":
         state.validate_plan(body)
     else:
         raise RuntimeError(f"Unknown keyed route: {route_name}")
 
 
-def _apply_keyed(route_name: str, state: State, path_id: str | None, body: dict) -> tuple[int, dict]:
+def _apply_keyed(
+    route_name: str, state: State, path_id: str | None, body: dict, caller: str | None = None
+) -> tuple[int, dict]:
     if route_name == "tokens":
         return state.apply_token(body)
     if route_name == "releases":
         return state.apply_release(body)
+    if route_name == "yanks":
+        return state.apply_yank(body)
     if route_name == "advisories":
         return state.apply_advisory(body)
     if route_name == "advisory_exploited":
@@ -205,16 +221,20 @@ def _apply_keyed(route_name: str, state: State, path_id: str | None, body: dict)
         return state.apply_scan(path_id, body)
     if route_name == "deployment_changes":
         return state.apply_change(path_id, body)
+    if route_name == "freezes":
+        return state.apply_freeze(caller, body)
     if route_name == "plans":
         return state.apply_plan(body)
     raise RuntimeError(f"Unknown keyed route: {route_name}")
 
 
-def _execute_keyed_step_fg(route_name: str, state: State, path_id: str | None, body: dict) -> tuple[int, dict]:
+def _execute_keyed_step_fg(
+    route_name: str, state: State, path_id: str | None, body: dict, caller: str | None = None
+) -> tuple[int, dict]:
     if body["day"] < state.high_day:
         return 409, {"error": {"code": "stale_time", "message": "stale_time"}}
     try:
-        status, resp = _apply_keyed(route_name, state, path_id, body)
+        status, resp = _apply_keyed(route_name, state, path_id, body, caller=caller)
     except ApiError as exc:
         return exc.status, {"error": {"code": exc.code, "message": exc.message}}
     if status in (200, 201):
@@ -236,7 +256,12 @@ class ExposureApp:
         self.gen = 0
         self.journal_count = 0
         self._journal_file = None
+        with open(DASHBOARD_PATH, "rb") as f:
+            self._dashboard_html = f.read()
         self._load_and_replay()
+
+    def get_dashboard_html(self) -> bytes:
+        return self._dashboard_html
 
     def close(self) -> None:
         with self.lock:
@@ -335,7 +360,7 @@ class ExposureApp:
                 if matched is None:
                     raise ValueError(f"Unknown route in journal: {method} {path}")
                 route_name, _ = matched
-                status, response = _execute_keyed_step_fg(route_name, self.state, path_id, body)
+                status, response = _execute_keyed_step_fg(route_name, self.state, path_id, body, caller=caller)
                 self.keys[(caller, key)] = {
                     "caller": caller,
                     "key": key,
@@ -420,7 +445,7 @@ class ExposureApp:
             doc = _parse_json_object(raw_body)
             if set(doc.keys()) != _EXPORT_DOC_KEYS:
                 raise ApiError(422, "validation_failed", "invalid export document shape")
-            if doc["format"] != EXPORT_FORMAT or not isinstance(doc["state"], dict) or not isinstance(doc["keys"], list):
+            if doc["format"] not in (EXPORT_FORMAT, STAGE1_EXPORT_FORMAT) or not isinstance(doc["state"], dict) or not isinstance(doc["keys"], list):
                 raise ApiError(422, "validation_failed", "invalid export document fields")
             if not isinstance(doc["mac"], str):
                 raise ApiError(422, "validation_failed", "invalid export mac")
@@ -437,7 +462,13 @@ class ExposureApp:
                 if ck in new_keys:
                     raise ApiError(422, "validation_failed", "duplicate idempotency key in export")
                 new_keys[ck] = item
-            new_state = State.from_dict(doc["state"])
+            try:
+                if doc["format"] == STAGE1_EXPORT_FORMAT:
+                    new_state = State.from_stage1_dict(doc["state"])
+                else:
+                    new_state = State.from_dict(doc["state"])
+            except (ApiError, KeyError, TypeError, ValueError) as exc:
+                raise ApiError(422, "validation_failed", "invalid export state") from exc
             self.state = new_state
             self.keys = new_keys
             self.gen += 1
@@ -511,7 +542,7 @@ class ExposureApp:
             raise ApiError(409, "idempotency_key_reuse", "idempotency key reused with different request")
 
         # (f) stale_time + (g) apply_*
-        status, response = _execute_keyed_step_fg(route_name, self.state, path_id, body)
+        status, response = _execute_keyed_step_fg(route_name, self.state, path_id, body, caller=caller)
 
         # Persist outcome before sending response
         journal_entry = {
@@ -627,6 +658,20 @@ class ExposureHandler(BaseHTTPRequestHandler):
 
     def _handle(self, method: str) -> None:
         raw_body, body_err = self._read_body()
+        parsed_path = urllib.parse.urlsplit(self.path).path
+        if method in ("GET", "HEAD") and parsed_path == "/dashboard":
+            try:
+                payload = self.server.app.get_dashboard_html()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if method != "HEAD":
+                    self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
+            return
         try:
             status, resp_body = self.server.app.handle_request(
                 method, self.path, self.headers, raw_body, body_err
