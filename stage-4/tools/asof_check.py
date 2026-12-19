@@ -419,6 +419,15 @@ class HttpClient:
         self.host = parsed.hostname or "127.0.0.1"
         self.port = parsed.port or 80
         self.timeout = timeout
+        self._conn: http.client.HTTPConnection | None = None
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            self._conn = None
 
     def request(
         self,
@@ -444,13 +453,18 @@ class HttpClient:
         else:
             payload = None
 
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
-        try:
-            conn.request(method, path, body=payload, headers=headers)
-            resp = conn.getresponse()
-            return resp.status, resp.read()
-        finally:
-            conn.close()
+        for attempt in range(2):
+            if self._conn is None:
+                self._conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+            try:
+                self._conn.request(method, path, body=payload, headers=headers)
+                resp = self._conn.getresponse()
+                return resp.status, resp.read()
+            except (http.client.HTTPException, OSError):
+                self.close()
+                if attempt == 1:
+                    raise
+        raise RuntimeError("unreachable")
 
 
 def wait_health(client: HttpClient, timeout_s: float = 30.0) -> float:
@@ -904,6 +918,7 @@ def run_docker_mode(args: argparse.Namespace) -> int:
             all_issues.extend(pr)
 
             # SIGKILL + restart durability check
+            client1.close()
             subprocess.run(["docker", "kill", "-s", "KILL", c1], check=True, stdout=subprocess.DEVNULL)
             subprocess.run(["docker", "start", c1], check=True, stdout=subprocess.DEVNULL)
             rboot = wait_health(client1)
