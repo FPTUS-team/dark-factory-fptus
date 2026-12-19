@@ -1,59 +1,69 @@
-"""Patch planner for Exposure Stage 1."""
+"""Patch planner for Exposure Stage 2.
+
+Supports multi-ecosystem packages (plain, wren, heron, crane), shared upgrade
+slots for non-plain packages (grouped by (ecosystem, package, canon version)),
+yanked releases, and deployment freezes. Uses a per-package sweep-line over
+non-yanked release plateaus, freeze-aware window urgency weighting, and lazy
+submodular greedy slot selection across plain upgrades and shared groups.
+
+Pure with respect to `state`; no cross-call mutable state.
+"""
+
+from __future__ import annotations
 
 import bisect
+import heapq
 import math
 import time
 
-from app.validate import in_ranges, vkey
+from app import versions
 
-_LOOKAHEAD_DAYS = 7
-_DISCOUNT = 0.96
+_VER_LOOKAHEAD_DAYS = 7
+_VER_DISCOUNT = 0.96
+_WAIT_HORIZON_DAYS = 14
 _WAIT_POWER = 0.35
 _TIME_BUDGET_S = 0.400
 
 
-def _band_days(severity: int) -> int:
-    if severity >= 90:
-        return 7
-    if severity >= 70:
-        return 30
-    if severity >= 40:
-        return 90
-    return 180
-
-
-def _wait_days(windows: list[int], day: int) -> int:
-    """Return days (>= 1) until the deployment's next maintenance window after day."""
-    wset = set(windows)
-    for k in range(1, 8):
-        if (day + k) % 7 in wset:
+def _wait_days(dep: dict, state, day: int) -> int:
+    """Return days (>= 1) until the deployment's next unfrozen maintenance window."""
+    wset = set(dep["windows"])
+    has_freezes = bool(state.freezes.get(dep["deployment_id"]))
+    dep_id = dep["deployment_id"]
+    for k in range(1, _WAIT_HORIZON_DAYS):
+        if (day + k) % 7 in wset and (not has_freezes or not state.frozen(dep_id, day + k)):
             return k
-    return 7
+    return _WAIT_HORIZON_DAYS
 
 
-def _expected_exploit_factor(adv: dict, day: int, target_day: int) -> float:
-    """Expected exploitation multiplier on target_day given state as of day."""
+def _ef_curve(adv: dict, day: int, horizon: int) -> list[float]:
+    """Conditional expected exploit multiplier for k = 0..horizon-1."""
     exploited_day = adv["exploited_day"]
     if exploited_day is not None:
-        return 10.0 if exploited_day <= target_day else 1.0
-    if target_day <= day:
-        return 1.0
+        return [10.0 if exploited_day <= day + k else 1.0 for k in range(horizon)]
     likelihood = adv["likelihood"]
     if likelihood <= 0:
-        return 1.0
+        return [1.0] * horizon
     prob = likelihood / 1000.0
     pub = adv["published_day"]
     s_cur = math.exp(-max(0, day - pub) / 10.0)
     denom = (1.0 - prob) + prob * s_cur
     if denom <= 0.0:
-        return 1.0
-    s_target = math.exp(-max(0, target_day - pub) / 10.0)
-    cond_prob = prob * (s_cur - s_target) / denom
-    if cond_prob <= 0.0:
-        return 1.0
-    if cond_prob >= 1.0:
-        return 10.0
-    return 1.0 + 9.0 * cond_prob
+        return [1.0] * horizon
+    step = math.exp(-1.0 / 10.0)
+    s_tgt = s_cur
+    out = [1.0]
+    for k in range(1, horizon):
+        if day + k > pub:
+            s_tgt *= step
+        cp = prob * (s_cur - s_tgt) / denom
+        if cp <= 0.0:
+            out.append(1.0)
+        elif cp >= 1.0:
+            out.append(10.0)
+        else:
+            out.append(1.0 + 9.0 * cp)
+    return out
 
 
 def _discount_weights(horizon: int, discount: float) -> tuple[list[float], float]:
@@ -67,38 +77,34 @@ def _discount_weights(horizon: int, discount: float) -> tuple[list[float], float
     return powers, total
 
 
-_DISC_POWERS, _DISC_SUM = _discount_weights(_LOOKAHEAD_DAYS, _DISCOUNT)
+_DISC_POWERS, _DISC_SUM = _discount_weights(_VER_LOOKAHEAD_DAYS, _VER_DISCOUNT)
 
 
 def _adv_unit_avgs(adv: dict, day: int) -> tuple[float, ...]:
-    """Return unit (crit=1) horizon-average loss indexed by clamped (fix_by - day) + 1 in [0..7].
-
-    Index 0 corresponds to fix_by - day <= -1 (overdue every day in [day, day+6]).
-    Index 7 corresponds to fix_by - day >= 6 (never overdue in [day, day+6]).
-    """
+    """Unit (crit=1) horizon-average loss indexed by clamped (fix_by - day) + 1 in [0..7]."""
     sev = adv["severity"]
-    efs = [_expected_exploit_factor(adv, day, day + k) for k in range(_LOOKAHEAD_DAYS)]
-    scale = sev / _DISC_SUM
+    efs = _ef_curve(adv, day, _VER_LOOKAHEAD_DAYS)
     disc = _DISC_POWERS
-    weighted = [disc[k] * efs[k] for k in range(_LOOKAHEAD_DAYS)]
+    weighted = [disc[k] * efs[k] for k in range(_VER_LOOKAHEAD_DAYS)]
     total = sum(weighted)
-    # Build prefix sums so offset `off = k_boundary` has k <= off at 1x and k > off at 5x.
-    out = [0.0] * (_LOOKAHEAD_DAYS + 1)
-    # index 0 => off = -1 => all 7 days at 5x
+    scale = sev / _DISC_SUM
+
+    out = [0.0] * (_VER_LOOKAHEAD_DAYS + 1)
     out[0] = 5.0 * total * scale
     prefix = 0.0
-    for off in range(_LOOKAHEAD_DAYS):
+    for off in range(_VER_LOOKAHEAD_DAYS):
         prefix += weighted[off]
         out[off + 1] = (prefix + 5.0 * (total - prefix)) * scale
     return tuple(out)
 
 
 def _adv_release_intervals(
+    eco: str,
     ranges: list[dict],
-    rel_keys: list[tuple[int, int, int]],
-    vkey_cache: dict[str, tuple[int, int, int]],
+    rel_keys: list,
+    sk_cache: dict[tuple[str, str], object],
 ) -> list[tuple[int, int]]:
-    """Return merged half-open release index intervals [lo, hi) covered by an advisory's ranges."""
+    """Merged half-open release index intervals [lo, hi) covered by ranges."""
     n = len(rel_keys)
     if n == 0:
         return []
@@ -109,18 +115,20 @@ def _adv_release_intervals(
         if intro is None:
             lo = 0
         else:
-            ik = vkey_cache.get(intro)
+            k = (eco, intro)
+            ik = sk_cache.get(k)
             if ik is None:
-                ik = vkey(intro)
-                vkey_cache[intro] = ik
+                ik = versions.sort_key(eco, intro)
+                sk_cache[k] = ik
             lo = bisect.bisect_left(rel_keys, ik)
         if fixed is None:
             hi = n
         else:
-            fk = vkey_cache.get(fixed)
+            k = (eco, fixed)
+            fk = sk_cache.get(k)
             if fk is None:
-                fk = vkey(fixed)
-                vkey_cache[fixed] = fk
+                fk = versions.sort_key(eco, fixed)
+                sk_cache[k] = fk
             hi = bisect.bisect_left(rel_keys, fk)
         if lo < hi:
             raw.append((lo, hi))
@@ -138,35 +146,49 @@ def _adv_release_intervals(
     return merged
 
 
-def _precompute_packages(state, needed_pkgs: set[str], day: int) -> dict:
-    """Precompute sweep-line advisory transitions, unit risk tables, and release indices per package."""
-    pkg_cache: dict[str, tuple] = {}
+def _precompute_packages(
+    state,
+    needed_pkgs: set[tuple[str, str]],
+    day: int,
+    sk_cache: dict[tuple[str, str], object],
+    canon_cache: dict[tuple[str, str], object],
+) -> dict[tuple[str, str], tuple]:
+    """Precompute non-yanked release arrays, sweep-line plateaus, and unit risk tables."""
+    pkg_cache: dict[tuple[str, str], tuple] = {}
     adv_avg_cache: dict[str, tuple[float, ...]] = {}
-    vkey_cache: dict[str, tuple[int, int, int]] = {}
-    max_slot = _LOOKAHEAD_DAYS
+    max_slot = _VER_LOOKAHEAD_DAYS
 
-    for pkg in needed_pkgs:
-        rels_raw = state.releases.get(pkg, ())
+    for pk in needed_pkgs:
+        eco, _ = pk
+        yanked_set = state.yanked.get(pk) or ()
+        rels_raw = state.releases.get(pk, ())
+
+        # Keep only non-yanked releases, sorted ascending by ecosystem sort_key.
         keyed_rels = []
         for ver in rels_raw:
-            vk = vkey_cache.get(ver)
-            if vk is None:
-                vk = vkey(ver)
-                vkey_cache[ver] = vk
-            keyed_rels.append((vk, ver))
-        keyed_rels.sort()
-        n = len(keyed_rels)
-        rel_keys = [vk for vk, _ in keyed_rels]
-        rel_vers = [ver for _, ver in keyed_rels]
-        ver_to_idx = {ver: i for i, ver in enumerate(rel_vers)}
+            ck = (eco, ver)
+            cv = canon_cache.get(ck)
+            if cv is None:
+                cv = versions.canon(eco, ver)
+                canon_cache[ck] = cv
+            if cv in yanked_set:
+                continue
+            sk = sk_cache.get(ck)
+            if sk is None:
+                sk = versions.sort_key(eco, ver)
+                sk_cache[ck] = sk
+            keyed_rels.append((sk, ver))
+        keyed_rels.sort(key=lambda x: x[0])
 
-        adv_ids = state.advisories_by_package.get(pkg, ())
+        n = len(keyed_rels)
+        rel_keys = [x[0] for x in keyed_rels]
+        rel_vers = [x[1] for x in keyed_rels]
+
+        adv_ids = state.advisories_by_package.get(pk, ())
         adv_avgs: list[tuple[float, ...]] = []
         adv_new_avgs: list[float] = []
         adv_index: dict[str, int] = {}
-        # transitions[r] holds (adv_idx, delta_sign) where delta_sign is +1 (enters) or -1 (leaves) at release r.
         transitions: list[list[tuple[int, int]]] = [[] for _ in range(n + 1)]
-        # baseline_new_delta[r] sums new-exposure score changes from non-open advisories entering/leaving at r.
         new_score_delta = [0.0] * (n + 1)
 
         for idx, aid in enumerate(adv_ids):
@@ -177,31 +199,23 @@ def _precompute_packages(state, needed_pkgs: set[str], day: int) -> dict:
                 unit_avgs = _adv_unit_avgs(adv, day)
                 adv_avg_cache[aid] = unit_avgs
             adv_avgs.append(unit_avgs)
-            new_val = unit_avgs[max_slot]
-            adv_new_avgs.append(new_val)
+            nv = unit_avgs[max_slot]
+            adv_new_avgs.append(nv)
 
-            for lo, hi in _adv_release_intervals(adv["ranges"], rel_keys, vkey_cache):
+            for lo, hi in _adv_release_intervals(eco, adv["ranges"], rel_keys, sk_cache):
                 transitions[lo].append((idx, 1))
                 transitions[hi].append((idx, -1))
-                new_score_delta[lo] -= new_val
-                new_score_delta[hi] += new_val
+                new_score_delta[lo] -= nv
+                new_score_delta[hi] += nv
 
-        # Also track only active indices whose transition exists at r, and build per-release new_score_delta.
-        # Compute prefix new_score for fast O(1) initialization at any starting release index.
-        # rel_new_score[r] = -sum(adv_new_avgs[i] for active i at release r).
         rel_new_score = [0.0] * n
         cur_ns = 0.0
         for r in range(n):
             cur_ns += new_score_delta[r]
             rel_new_score[r] = cur_ns
 
-        # Compact transitions for r in [0..n-1] that are non-empty, plus exact bitmask per release
-        # only when needed for tie-breaking? Even simpler: keep non-empty step indices for fast sweep!
-        # Wait: store compact list of (r, events) for r where transitions[r] is non-empty!
-        # Maintain active advisory bitmask at each plateau boundary (exact because intervals are merged).
         event_indices = [r for r in range(n) if transitions[r]]
         plateaus: list[tuple[int, int, list[tuple[int, int]], int]] = []
-        # Each tuple: (start_r, end_r_exclusive, events_entering_start_r, plateau_mask)
         if n > 0:
             starts = event_indices
             if not starts or starts[0] != 0:
@@ -214,12 +228,12 @@ def _precompute_packages(state, needed_pkgs: set[str], day: int) -> dict:
                 er = starts[pos + 1] if pos + 1 < len(starts) else n
                 plateaus.append((sr, er, events, running_mask))
 
-        pkg_cache[pkg] = (
+        pkg_cache[pk] = (
             adv_avgs,
             adv_new_avgs,
             adv_index,
+            rel_keys,
             rel_vers,
-            ver_to_idx,
             rel_new_score,
             plateaus,
             n,
@@ -228,32 +242,55 @@ def _precompute_packages(state, needed_pkgs: set[str], day: int) -> dict:
     return pkg_cache
 
 
-def _best_upgrade_for_pair(
-    crit: int,
+def _find_plateau(plateaus: list[tuple], idx: int) -> int:
+    lo = 0
+    hi = len(plateaus) - 1
+    while lo <= hi:
+        mid = (lo + hi) >> 1
+        sr, er, _, _ = plateaus[mid]
+        if sr <= idx < er:
+            return mid
+        if idx < sr:
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    return 0
+
+
+def _pair_open_state(
+    eco: str,
     cur_ver: str,
     exps: list[dict],
     pkg_entry: tuple,
     day: int,
-) -> tuple[float, str] | None:
-    """Choose the best newer released version closing at least one open exposure via sweep-line."""
-    (
-        adv_avgs,
-        adv_new_avgs,
-        adv_index,
-        rel_vers,
-        ver_to_idx,
-        rel_new_score,
-        plateaus,
-        n,
-    ) = pkg_entry
+    sk_cache: dict[tuple[str, str], object],
+):
+    """Prepare open exposure tables and first candidate plateau index for a (dep, pk) pair."""
+    adv_avgs, adv_new_avgs, adv_index, rel_keys, _, _, plateaus, n = pkg_entry
+    if n == 0:
+        return None
+    ck = (eco, cur_ver)
+    cur_sk = sk_cache.get(ck)
+    if cur_sk is None:
+        cur_sk = versions.sort_key(eco, cur_ver)
+        sk_cache[ck] = cur_sk
 
-    cur_idx = ver_to_idx.get(cur_ver)
-    if cur_idx is None or cur_idx + 1 >= n:
+    first_newer = bisect.bisect_right(rel_keys, cur_sk)
+    if first_newer >= n:
+        return None
+
+    cur_in_rel = first_newer > 0 and rel_keys[first_newer - 1] == cur_sk
+    if cur_in_rel:
+        p_start = _find_plateau(plateaus, first_newer - 1) + 1
+    else:
+        p_start = _find_plateau(plateaus, first_newer)
+    if p_start >= len(plateaus):
         return None
 
     open_unit_by_idx: dict[int, float] = {}
     open_extra_by_idx: dict[int, float] = {}
-    max_slot = _LOOKAHEAD_DAYS
+    max_slot = _VER_LOOKAHEAD_DAYS
+    open_total = 0.0
     for exp in exps:
         idx = adv_index[exp["advisory_id"]]
         off = exp["fix_by"] - day
@@ -265,250 +302,587 @@ def _best_upgrade_for_pair(
             slot = off + 1
         val = adv_avgs[idx][slot]
         open_unit_by_idx[idx] = val
+        open_total += val
         extra = val - adv_new_avgs[idx]
         if extra != 0.0:
             open_extra_by_idx[idx] = extra
 
     if not open_unit_by_idx:
         return None
-
-    # Find the plateau containing cur_idx.
-    # Binary search on start_r would be tiny; linear scan or bisect on plateaus.
-    # Compute open_mask_count currently active (closed_count starts at 0) and exact score delta
-    # relative to rel_new_score[cur_idx] using only open advisories!
-    # For any release r >= cur_idx:
-    #   score(r) = sum(open_unit[i] for i in open) + rel_new_score[r] - sum(open_extra[i] for active i in open)
-    # Wait: even cleaner, maintain `open_active_extra` and `closed_count` directly by walking transitions
-    # from cur_idx + 1 to n - 1, where each plateau's newest release is `er - 1`.
-    # First find the plateau index containing cur_idx.
-    lo = 0
-    hi = len(plateaus) - 1
-    p_cur = 0
-    while lo <= hi:
-        mid = (lo + hi) >> 1
-        sr, er, _, _ = plateaus[mid]
-        if sr <= cur_idx < er:
-            p_cur = mid
-            break
-        if cur_idx < sr:
-            hi = mid - 1
-        else:
-            lo = mid + 1
-
-    open_total = 0.0
-    for val in open_unit_by_idx.values():
-        open_total += val
-    active_extra = 0.0
-    for extra in open_extra_by_idx.values():
-        active_extra += extra
-
-    closed_count = 0
-    best_score: float | None = None
-    best_mask = -1
-    best_ver: str | None = None
-
-    # Walk each plateau strictly after cur_idx's plateau.
-    # (Inside cur_idx's own plateau, no advisory enters or leaves, so nothing can close!)
-    for p_idx in range(p_cur + 1, len(plateaus)):
-        sr, er, events, p_mask = plateaus[p_idx]
-        for adv_idx, sign in events:
-            if adv_idx in open_unit_by_idx:
-                if sign == -1:
-                    closed_count += 1
-                    if adv_idx in open_extra_by_idx:
-                        active_extra -= open_extra_by_idx[adv_idx]
-                else:
-                    closed_count -= 1
-                    if adv_idx in open_extra_by_idx:
-                        active_extra += open_extra_by_idx[adv_idx]
-        if closed_count > 0:
-            r = er - 1
-            unit_score = open_total + rel_new_score[r] - active_extra
-            if best_score is None or unit_score > best_score + 1e-12:
-                best_score = unit_score
-                best_mask = p_mask
-                best_ver = rel_vers[r]
-            elif abs(unit_score - best_score) <= 1e-12 and p_mask == best_mask:
-                best_ver = rel_vers[r]
-
-    if best_ver is None or best_score is None:
-        return None
-    return crit * best_score, best_ver
+    return p_start, cur_in_rel, open_unit_by_idx, open_extra_by_idx, open_total
 
 
-def make_plan_policy(state, day: int, slots: int) -> list[dict]:
-    """Generate a patch plan following the spec §14 starting policy."""
-    if slots <= 0:
-        return []
-    wd = day % 7
-    sorted_releases: dict[str, list[str]] = {}
-    candidates: list[tuple[int, str, str, str, str]] = []
-
-    for (dep_id, adv_id), exp in state.exposures.items():
-        dep = state.deployments.get(dep_id)
-        if dep is None or wd not in dep["windows"]:
-            continue
-        pkg = exp["package"]
-        cur_ver = dep["packages"].get(pkg)
-        if cur_ver is None:
-            continue
-        cur_key = vkey(cur_ver)
-        rels = sorted_releases.get(pkg)
-        if rels is None:
-            rels = sorted(state.releases.get(pkg, ()), key=vkey)
-            sorted_releases[pkg] = rels
-        ranges = state.advisories[adv_id]["ranges"]
-        chosen_ver = None
-        for rel_ver in rels:
-            if vkey(rel_ver) > cur_key and not in_ranges(rel_ver, ranges):
-                chosen_ver = rel_ver
-                break
-        if chosen_ver is not None:
-            weight = state.weight(exp, day)
-            candidates.append((-weight, dep_id, adv_id, pkg, chosen_ver))
-
-    candidates.sort()
-    upgrades: list[dict] = []
-    done: set[tuple[str, str]] = set()
-    for _, dep_id, _, pkg, chosen_ver in candidates:
-        if len(upgrades) >= slots:
-            break
-        pair = (dep_id, pkg)
-        if pair in done:
-            continue
-        done.add(pair)
-        upgrades.append(
-            {"deployment_id": dep_id, "package": pkg, "version": chosen_ver}
-        )
-    return upgrades
-
-
-def _cheap_upgrade_for_pair(
+def _evaluate_plateaus_for_pair(
+    eco: str,
     crit: int,
     cur_ver: str,
     exps: list[dict],
     pkg_entry: tuple,
     day: int,
-) -> tuple[float, str] | None:
-    """Fast O(open + plateau_jumps) fallback preserving §1 rules 3 and 4 under time pressure."""
-    (
-        adv_avgs,
-        _,
-        adv_index,
-        rel_vers,
-        ver_to_idx,
-        _,
-        plateaus,
-        n,
-    ) = pkg_entry
-    cur_idx = ver_to_idx.get(cur_ver)
-    if cur_idx is None or cur_idx + 1 >= n:
+    sk_cache: dict[tuple[str, str], object],
+    collect_all: bool,
+) -> tuple[int, str, float, list[tuple[int, float]]] | None:
+    """Evaluate closing plateaus for a (dep, pk) pair via sweep-line.
+
+    Returns (best_p_idx, best_ver, best_score, plat_scores) or None if no closing release exists.
+    When `collect_all` is True, `plat_scores` contains all positive-score (p_idx, score) pairs
+    (or [(best_p_idx, best_score)] if none are positive).
+    """
+    prep = _pair_open_state(eco, cur_ver, exps, pkg_entry, day, sk_cache)
+    if prep is None:
         return None
-    # Locate cur_idx plateau and pick the newest release in the first later plateau that closes
-    # any open exposure (guarantees Rule 3 and Rule 4 with minimal work).
-    lo = 0
-    hi = len(plateaus) - 1
-    p_cur = 0
-    while lo <= hi:
-        mid = (lo + hi) >> 1
-        sr, er, _, _ = plateaus[mid]
-        if sr <= cur_idx < er:
-            p_cur = mid
-            break
-        if cur_idx < sr:
-            hi = mid - 1
-        else:
-            lo = mid + 1
-    open_ids = {adv_index[e["advisory_id"]] for e in exps}
-    for p_idx in range(p_cur + 1, len(plateaus)):
-        _, er, events, _ = plateaus[p_idx]
-        if any(sign == -1 and adv_idx in open_ids for adv_idx, sign in events):
-            best_score = 0.0
-            for e in exps:
-                idx = adv_index[e["advisory_id"]]
-                off = e["fix_by"] - day
-                slot = 0 if off < -1 else (_LOOKAHEAD_DAYS if off >= _LOOKAHEAD_DAYS - 1 else off + 1)
-                best_score += adv_avgs[idx][slot]
-            return crit * best_score, rel_vers[er - 1]
+    p_start, cur_in_rel, open_unit_by_idx, open_extra_by_idx, open_total = prep
+    rel_vers = pkg_entry[4]
+    rel_new_score = pkg_entry[5]
+    plateaus = pkg_entry[6]
+
+    best_score: float | None = None
+    best_mask = -1
+    best_p_idx = -1
+    best_ver = ""
+    positives: list[tuple[int, float]] = []
+
+    if cur_in_rel:
+        active_extra = 0.0
+        for extra in open_extra_by_idx.values():
+            active_extra += extra
+        closed_count = 0
+        for p_idx in range(p_start, len(plateaus)):
+            _, er, events, p_mask = plateaus[p_idx]
+            for adv_idx, sign in events:
+                if adv_idx in open_unit_by_idx:
+                    if sign == -1:
+                        closed_count += 1
+                        if adv_idx in open_extra_by_idx:
+                            active_extra -= open_extra_by_idx[adv_idx]
+                    else:
+                        closed_count -= 1
+                        if adv_idx in open_extra_by_idx:
+                            active_extra += open_extra_by_idx[adv_idx]
+            if closed_count > 0:
+                r = er - 1
+                score = crit * (open_total + rel_new_score[r] - active_extra)
+                if collect_all and score > 0.0:
+                    positives.append((p_idx, score))
+                if best_score is None or score > best_score + 1e-12:
+                    best_score = score
+                    best_mask = p_mask
+                    best_p_idx = p_idx
+                    best_ver = rel_vers[r]
+                elif abs(score - best_score) <= 1e-12 and p_mask == best_mask:
+                    best_p_idx = p_idx
+                    best_ver = rel_vers[r]
+    else:
+        # cur_ver is absent from non-yanked rel_vers (e.g. yanked); check p_mask directly.
+        for p_idx in range(p_start, len(plateaus)):
+            _, er, _, p_mask = plateaus[p_idx]
+            closes = False
+            active_extra = 0.0
+            for adv_idx in open_unit_by_idx:
+                if p_mask & (1 << adv_idx):
+                    extra = open_extra_by_idx.get(adv_idx)
+                    if extra is not None:
+                        active_extra += extra
+                else:
+                    closes = True
+            if closes:
+                r = er - 1
+                score = crit * (open_total + rel_new_score[r] - active_extra)
+                if collect_all and score > 0.0:
+                    positives.append((p_idx, score))
+                if best_score is None or score > best_score + 1e-12:
+                    best_score = score
+                    best_mask = p_mask
+                    best_p_idx = p_idx
+                    best_ver = rel_vers[r]
+                elif abs(score - best_score) <= 1e-12 and p_mask == best_mask:
+                    best_p_idx = p_idx
+                    best_ver = rel_vers[r]
+
+    if best_p_idx < 0 or best_score is None:
+        return None
+    if collect_all and not positives:
+        positives = [(best_p_idx, best_score)]
+    return best_p_idx, best_ver, best_score, positives
+
+
+def _cheap_upgrade_for_pair(
+    eco: str,
+    crit: int,
+    cur_ver: str,
+    exps: list[dict],
+    pkg_entry: tuple,
+    day: int,
+    sk_cache: dict[tuple[str, str], object],
+) -> tuple[str, int, float] | None:
+    """Fast fallback returning (release_ver, plateau_idx, approx_score) preserving Rules 3 and 4."""
+    prep = _pair_open_state(eco, cur_ver, exps, pkg_entry, day, sk_cache)
+    if prep is None:
+        return None
+    p_start, cur_in_rel, open_unit_by_idx, _, open_total = prep
+    rel_vers = pkg_entry[4]
+    plateaus = pkg_entry[6]
+
+    if cur_in_rel:
+        for p_idx in range(p_start, len(plateaus)):
+            _, er, events, _ = plateaus[p_idx]
+            if any(sign == -1 and adv_idx in open_unit_by_idx for adv_idx, sign in events):
+                return rel_vers[er - 1], p_idx, crit * open_total
+    else:
+        for p_idx in range(p_start, len(plateaus)):
+            _, er, _, p_mask = plateaus[p_idx]
+            if any(not (p_mask & (1 << adv_idx)) for adv_idx in open_unit_by_idx):
+                return rel_vers[er - 1], p_idx, crit * open_total
     return None
 
 
+def _pair_score_at_plateau(
+    eco: str,
+    crit: int,
+    cur_ver: str,
+    exps: list[dict],
+    pkg_entry: tuple,
+    p_idx: int,
+    day: int,
+    sk_cache: dict[tuple[str, str], object],
+) -> float | None:
+    """Exact crit*unit score if upgrading (cur_ver -> plateau p_idx) is valid & closes >=1 exp."""
+    adv_avgs, adv_new_avgs, adv_index, rel_keys, _, rel_new_score, plateaus, _ = pkg_entry
+    _, er, _, p_mask = plateaus[p_idx]
+    target_r = er - 1
+
+    ck = (eco, cur_ver)
+    cur_sk = sk_cache.get(ck)
+    if cur_sk is None:
+        cur_sk = versions.sort_key(eco, cur_ver)
+        sk_cache[ck] = cur_sk
+    if not (cur_sk < rel_keys[target_r]):
+        return None
+
+    open_total = 0.0
+    active_extra = 0.0
+    closes = False
+    max_slot = _VER_LOOKAHEAD_DAYS
+    for exp in exps:
+        idx = adv_index[exp["advisory_id"]]
+        off = exp["fix_by"] - day
+        slot = 0 if off < -1 else (max_slot if off >= max_slot - 1 else off + 1)
+        val = adv_avgs[idx][slot]
+        open_total += val
+        if p_mask & (1 << idx):
+            active_extra += val - adv_new_avgs[idx]
+        else:
+            closes = True
+    if not closes:
+        return None
+    return crit * (open_total + rel_new_score[target_r] - active_extra)
+
+
+def make_plan_policy(state, day: int, slots: int) -> list[dict]:
+    """Generate a patch plan following the Stage 2 starting policy."""
+    if slots <= 0:
+        return []
+    wd = day % 7
+    sorted_releases: dict[tuple[str, str], list[tuple[object, str, object]]] = {}
+    candidates: list[tuple[int, str, str, str, str]] = []
+
+    for (dep_id, adv_id), exp in state.exposures.items():
+        dep = state.deployments.get(dep_id)
+        if dep is None or wd not in dep["windows"] or state.frozen(dep_id, day):
+            continue
+        eco = exp["ecosystem"]
+        pkg = exp["package"]
+        pk = (eco, pkg)
+        if pk not in dep["packages"]:
+            continue
+        weight = state.weight(exp, day)
+        candidates.append((-weight, dep_id, adv_id, eco, pkg))
+
+    candidates.sort()
+    upgrades: list[dict] = []
+    done: set[tuple[str, tuple[str, str]]] = set()
+    used_groups: set[tuple[tuple[str, str], object]] = set()
+    used_slots = 0
+
+    for _, dep_id, adv_id, eco, pkg in candidates:
+        pk = (eco, pkg)
+        pair = (dep_id, pk)
+        if pair in done:
+            continue
+        if used_slots >= slots and eco == "plain":
+            continue
+        rels = sorted_releases.get(pk)
+        if rels is None:
+            yanked_set = state.yanked.get(pk) or ()
+            built = []
+            for ver in state.releases.get(pk, ()):
+                cv = versions.canon(eco, ver)
+                if cv in yanked_set:
+                    continue
+                built.append((versions.sort_key(eco, ver), ver, cv))
+            built.sort(key=lambda x: x[0])
+            rels = built
+            sorted_releases[pk] = rels
+        if not rels:
+            continue
+        cur_ver = state.deployments[dep_id]["packages"][pk]
+        cur_sk = versions.sort_key(eco, cur_ver)
+        ranges = state.advisories[adv_id]["ranges"]
+        chosen_ver = None
+        chosen_canon = None
+        chosen_is_free = False
+        for rel_sk, rel_ver, rel_canon in rels:
+            if rel_sk <= cur_sk:
+                continue
+            is_free = eco != "plain" and (pk, rel_canon) in used_groups
+            if not is_free and used_slots >= slots:
+                continue
+            if not versions.in_ranges(eco, rel_ver, ranges):
+                chosen_ver = rel_ver
+                chosen_canon = rel_canon
+                chosen_is_free = is_free
+                break
+        if chosen_ver is not None:
+            done.add(pair)
+            upgrades.append(
+                {
+                    "deployment_id": dep_id,
+                    "ecosystem": eco,
+                    "package": pkg,
+                    "version": chosen_ver,
+                }
+            )
+            if not chosen_is_free:
+                used_slots += 1
+                if eco != "plain":
+                    used_groups.add((pk, chosen_canon))
+    return upgrades
+
+
+def _fill_free_and_rule4(
+    state,
+    day: int,
+    slots: int,
+    chosen_upgrades: dict[tuple[str, tuple[str, str]], tuple[str, int]],
+    used_groups: dict[tuple[str, str], set[int]],
+    used_slots: int,
+    elig_by_pair: dict[tuple[str, tuple[str, str]], list[dict]],
+    pkg_cache: dict[tuple[str, str], tuple],
+    sk_cache: dict[tuple[str, str], object],
+) -> list[dict]:
+    """Add all free net-nonnegative group upgrades, then enforce Rule 4 if slots remain."""
+    # Pass 1: always add every free upgrade into an existing non-plain group with net benefit >= 0.
+    for (dep_id, pk), exps in elig_by_pair.items():
+        if (dep_id, pk) in chosen_upgrades:
+            continue
+        eco, _ = pk
+        if eco == "plain":
+            continue
+        group_p_idxs = used_groups.get(pk)
+        if not group_p_idxs:
+            continue
+        dep = state.deployments[dep_id]
+        cur_ver = dep["packages"][pk]
+        pkg_entry = pkg_cache[pk]
+        best_sc = -1e-12
+        best_p = -1
+        for p_idx in group_p_idxs:
+            sc = _pair_score_at_plateau(
+                eco, dep["criticality"], cur_ver, exps, pkg_entry, p_idx, day, sk_cache
+            )
+            if sc is not None and sc > best_sc:
+                best_sc = sc
+                best_p = p_idx
+        if best_p >= 0:
+            er = pkg_entry[6][best_p][1]
+            chosen_upgrades[(dep_id, pk)] = (pkg_entry[4][er - 1], best_p)
+
+    # Pass 2: if slots remain, fill any remaining eligible pair with a closing release (Rule 4).
+    if used_slots < slots:
+        for (dep_id, pk), exps in sorted(elig_by_pair.items()):
+            if (dep_id, pk) in chosen_upgrades:
+                continue
+            eco, _ = pk
+            dep = state.deployments[dep_id]
+            cur_ver = dep["packages"][pk]
+            pkg_entry = pkg_cache[pk]
+
+            best_free_sc: float | None = None
+            best_free_p = -1
+            if eco != "plain":
+                group_p_idxs = used_groups.get(pk)
+                if group_p_idxs:
+                    for p_idx in group_p_idxs:
+                        sc = _pair_score_at_plateau(
+                            eco, dep["criticality"], cur_ver, exps, pkg_entry, p_idx, day, sk_cache
+                        )
+                        if sc is not None and (best_free_sc is None or sc > best_free_sc):
+                            best_free_sc = sc
+                            best_free_p = p_idx
+
+            if used_slots < slots:
+                if best_free_p >= 0 and best_free_sc is not None and best_free_sc >= 0.0:
+                    er = pkg_entry[6][best_free_p][1]
+                    chosen_upgrades[(dep_id, pk)] = (pkg_entry[4][er - 1], best_free_p)
+                    continue
+                res = _cheap_upgrade_for_pair(
+                    eco, dep["criticality"], cur_ver, exps, pkg_entry, day, sk_cache
+                )
+                if res is None:
+                    continue
+                rel_ver, p_idx, _ = res
+                chosen_upgrades[(dep_id, pk)] = (rel_ver, p_idx)
+                if eco == "plain":
+                    used_slots += 1
+                else:
+                    gs = used_groups.setdefault(pk, set())
+                    if p_idx not in gs:
+                        gs.add(p_idx)
+                        used_slots += 1
+            elif best_free_p >= 0 and best_free_sc is not None and best_free_sc >= 0.0:
+                er = pkg_entry[6][best_free_p][1]
+                chosen_upgrades[(dep_id, pk)] = (pkg_entry[4][er - 1], best_free_p)
+
+    return [
+        {
+            "deployment_id": dep_id,
+            "ecosystem": pk[0],
+            "package": pk[1],
+            "version": ver,
+        }
+        for (dep_id, pk), (ver, _) in sorted(chosen_upgrades.items())
+    ]
+
+
 def make_plan(state, day: int, slots: int) -> list[dict]:
-    """Generate a patch plan minimizing expected quarter risk within §1 rules 3 and 4."""
+    """Generate a Stage 2 patch plan maximizing expected loss reduction per slot."""
     if slots <= 0:
         return []
 
     deadline = time.monotonic() + _TIME_BUDGET_S
     wd = day % 7
-    by_pair: dict[tuple[str, str], list[dict]] = {}
-    needed_pkgs: set[str] = set()
-    dep_wait: dict[str, int] = {}
 
-    for (_, _), exp in state.exposures.items():
+    elig_by_pair: dict[tuple[str, tuple[str, str]], list[dict]] = {}
+    needed_pkgs: set[tuple[str, str]] = set()
+    elig_nonplain_by_pk: dict[tuple[str, str], list[str]] = {}
+    elig_plain_pairs: list[tuple[str, tuple[str, str]]] = []
+    seen_nonplain: dict[tuple[str, str], set[str]] = {}
+
+    for exp in state.exposures.values():
         dep_id = exp["deployment_id"]
         dep = state.deployments.get(dep_id)
-        if dep is None or wd not in dep["windows"]:
+        if dep is None or wd not in dep["windows"] or state.frozen(dep_id, day):
             continue
+        eco = exp["ecosystem"]
         pkg = exp["package"]
-        if pkg not in dep["packages"]:
+        pk = (eco, pkg)
+        if pk not in dep["packages"]:
             continue
-        needed_pkgs.add(pkg)
-        by_pair.setdefault((dep_id, pkg), []).append(exp)
-        if dep_id not in dep_wait:
-            dep_wait[dep_id] = _wait_days(dep["windows"], day)
+        needed_pkgs.add(pk)
+        pair = (dep_id, pk)
+        if pair not in elig_by_pair:
+            elig_by_pair[pair] = []
+            if eco == "plain":
+                elig_plain_pairs.append(pair)
+            else:
+                s = seen_nonplain.setdefault(pk, set())
+                if dep_id not in s:
+                    s.add(dep_id)
+                    elig_nonplain_by_pk.setdefault(pk, []).append(dep_id)
+        elig_by_pair[pair].append(exp)
 
-    if not by_pair:
+    if not elig_by_pair:
         return []
 
-    pkg_cache = _precompute_packages(state, needed_pkgs, day)
-    wait_mult: dict[int, float] = {}
+    sk_cache: dict[tuple[str, str], object] = {}
+    canon_cache: dict[tuple[str, str], object] = {}
+    pkg_cache = _precompute_packages(state, needed_pkgs, day, sk_cache, canon_cache)
 
-    positive_picks: list[tuple[float, str, str, str]] = []
-    fallback_picks: list[tuple[float, str, str, str]] = []
+    chosen_upgrades: dict[tuple[str, tuple[str, str]], tuple[str, int]] = {}
+    used_groups: dict[tuple[str, str], set[int]] = {}
+    used_slots = 0
     timed_out = False
 
-    for pair_num, ((dep_id, pkg), exps) in enumerate(by_pair.items()):
+    # Fast path: every eligible pair fits individually (no slot contention at all).
+    if len(elig_by_pair) <= slots:
+        for num, ((dep_id, pk), exps) in enumerate(elig_by_pair.items()):
+            if not timed_out and (num & 63) == 63 and time.monotonic() >= deadline:
+                timed_out = True
+            dep = state.deployments[dep_id]
+            cur_ver = dep["packages"][pk]
+            pkg_entry = pkg_cache[pk]
+            if timed_out:
+                res_c = _cheap_upgrade_for_pair(
+                    pk[0], dep["criticality"], cur_ver, exps, pkg_entry, day, sk_cache
+                )
+                if res_c is None:
+                    continue
+                ver, p_idx, _ = res_c
+            else:
+                res = _evaluate_plateaus_for_pair(
+                    pk[0], dep["criticality"], cur_ver, exps, pkg_entry, day, sk_cache, collect_all=False
+                )
+                if res is None:
+                    continue
+                p_idx, ver, _, _ = res
+            chosen_upgrades[(dep_id, pk)] = (ver, p_idx)
+            if pk[0] == "plain":
+                used_slots += 1
+            else:
+                gs = used_groups.setdefault(pk, set())
+                if p_idx not in gs:
+                    gs.add(p_idx)
+                    used_slots += 1
+        return _fill_free_and_rule4(
+            state, day, slots, chosen_upgrades, used_groups, used_slots, elig_by_pair, pkg_cache, sk_cache
+        )
+
+    # Compute freeze-aware maintenance-window urgency multiplier per eligible deployment.
+    wait_mult: dict[str, float] = {}
+    for dep_id, _ in elig_by_pair:
+        if dep_id not in wait_mult:
+            wait_mult[dep_id] = _wait_days(state.deployments[dep_id], state, day) ** _WAIT_POWER
+
+    # Build candidate pool: non-plain shared groups (pk, p_idx) and individual plain upgrades.
+    assigned_score: dict[tuple[str, tuple[str, str]], float] = {}
+    group_members: dict[tuple[str, str], dict[int, list[tuple[str, float]]]] = {}
+    pkg_ver: dict[tuple[str, str], int] = {}
+    neg_fallbacks: list[tuple[float, str, tuple[str, str], str, int]] = []
+    heap: list[tuple] = []
+    pair_num = 0
+
+    for pk, dep_ids in elig_nonplain_by_pk.items():
+        eco, _ = pk
+        pkg_entry = pkg_cache[pk]
+        pm: dict[int, list[tuple[str, float]]] = {}
+        pkg_ver[pk] = 0
+        for dep_id in dep_ids:
+            if not timed_out and (pair_num & 31) == 31 and time.monotonic() >= deadline:
+                timed_out = True
+            pair_num += 1
+            dep = state.deployments[dep_id]
+            cur_ver = dep["packages"][pk]
+            exps = elig_by_pair[(dep_id, pk)]
+            if timed_out:
+                res_c = _cheap_upgrade_for_pair(
+                    eco, dep["criticality"], cur_ver, exps, pkg_entry, day, sk_cache
+                )
+                if res_c is not None:
+                    rel_ver, p_idx, sc = res_c
+                    if sc > 0.0:
+                        pm.setdefault(p_idx, []).append((dep_id, sc * wait_mult[dep_id]))
+                    else:
+                        neg_fallbacks.append((-sc, dep_id, pk, rel_ver, p_idx))
+                continue
+            res = _evaluate_plateaus_for_pair(
+                eco, dep["criticality"], cur_ver, exps, pkg_entry, day, sk_cache, collect_all=True
+            )
+            if res is None:
+                continue
+            best_p_idx, best_ver, best_score, plat_scores = res
+            if best_score <= 0.0:
+                neg_fallbacks.append((-best_score, dep_id, pk, best_ver, best_p_idx))
+                continue
+            wm = wait_mult[dep_id]
+            for p_idx, sc in plat_scores:
+                pm.setdefault(p_idx, []).append((dep_id, sc * wm))
+        if pm:
+            group_members[pk] = pm
+            for p_idx, members in pm.items():
+                gain = sum(sc for _, sc in members)
+                if gain > 0.0:
+                    heapq.heappush(heap, (-gain, 0, pk, p_idx, 0))
+
+    for dep_id, pk in elig_plain_pairs:
         if not timed_out and (pair_num & 63) == 63 and time.monotonic() >= deadline:
             timed_out = True
+        pair_num += 1
         dep = state.deployments[dep_id]
-        cur_ver = dep["packages"].get(pkg)
-        if cur_ver is None:
-            continue
+        cur_ver = dep["packages"][pk]
+        exps = elig_by_pair[(dep_id, pk)]
+        pkg_entry = pkg_cache[pk]
         if timed_out:
-            best = _cheap_upgrade_for_pair(
-                dep["criticality"], cur_ver, exps, pkg_cache[pkg], day
+            res_c = _cheap_upgrade_for_pair(
+                "plain", dep["criticality"], cur_ver, exps, pkg_entry, day, sk_cache
             )
-        else:
-            best = _best_upgrade_for_pair(
-                dep["criticality"], cur_ver, exps, pkg_cache[pkg], day
-            )
-        if best is None:
+            if res_c is not None:
+                rel_ver, p_idx, sc = res_c
+                if sc > 0.0:
+                    heapq.heappush(heap, (-(sc * wait_mult[dep_id]), 1, dep_id, pk, rel_ver, p_idx))
+                else:
+                    neg_fallbacks.append((-sc, dep_id, pk, rel_ver, p_idx))
             continue
-        net_daily_score, best_ver = best
-        w = dep_wait[dep_id]
-        wm = wait_mult.get(w)
-        if wm is None:
-            wm = w ** _WAIT_POWER
-            wait_mult[w] = wm
-        rank_score = net_daily_score * wm
-        entry = (-rank_score, dep_id, pkg, best_ver)
-        if rank_score > 0.0:
-            positive_picks.append(entry)
+        res = _evaluate_plateaus_for_pair(
+            "plain", dep["criticality"], cur_ver, exps, pkg_entry, day, sk_cache, collect_all=False
+        )
+        if res is None:
+            continue
+        best_p_idx, best_ver, best_score, _ = res
+        if best_score <= 0.0:
+            neg_fallbacks.append((-best_score, dep_id, pk, best_ver, best_p_idx))
+            continue
+        heapq.heappush(heap, (-(best_score * wait_mult[dep_id]), 1, dep_id, pk, best_ver, best_p_idx))
+
+    # Lazy submodular greedy slot selection (shared groups vs individual plain upgrades).
+    while used_slots < slots and heap:
+        if not timed_out and time.monotonic() >= deadline:
+            timed_out = True
+            break
+        entry = heapq.heappop(heap)
+        if entry[1] == 1:
+            _, _, dep_id, pk, ver, p_idx = entry
+            if (dep_id, pk) in chosen_upgrades:
+                continue
+            chosen_upgrades[(dep_id, pk)] = (ver, p_idx)
+            used_slots += 1
         else:
-            fallback_picks.append(entry)
+            _, _, pk, p_idx, stamp = entry
+            if p_idx in used_groups.get(pk, ()):
+                continue
+            cur_stamp = pkg_ver[pk]
+            members = group_members[pk][p_idx]
+            if stamp != cur_stamp:
+                new_gain = 0.0
+                for dep_id, sc in members:
+                    prev = assigned_score.get((dep_id, pk), 0.0)
+                    if sc > prev:
+                        new_gain += sc - prev
+                if new_gain > 0.0:
+                    heapq.heappush(heap, (-new_gain, 0, pk, p_idx, cur_stamp))
+                continue
+            pkg_entry = pkg_cache[pk]
+            er = pkg_entry[6][p_idx][1]
+            ver = pkg_entry[4][er - 1]
+            used_groups.setdefault(pk, set()).add(p_idx)
+            used_slots += 1
+            pkg_ver[pk] = cur_stamp + 1
+            for dep_id, sc in members:
+                pair = (dep_id, pk)
+                prev = assigned_score.get(pair, 0.0)
+                if sc > prev:
+                    assigned_score[pair] = sc
+                    chosen_upgrades[pair] = (ver, p_idx)
 
-    positive_picks.sort()
-    upgrades = [
-        {"deployment_id": dep_id, "package": pkg, "version": ver}
-        for _, dep_id, pkg, ver in positive_picks[:slots]
-    ]
+    # Fill any remaining slots with least-negative closing upgrades if needed.
+    if used_slots < slots and neg_fallbacks:
+        neg_fallbacks.sort()
+        for _, dep_id, pk, ver, p_idx in neg_fallbacks:
+            if used_slots >= slots:
+                break
+            pair = (dep_id, pk)
+            if pair in chosen_upgrades:
+                continue
+            if pk[0] == "plain":
+                chosen_upgrades[pair] = (ver, p_idx)
+                used_slots += 1
+            else:
+                gs = used_groups.setdefault(pk, set())
+                if p_idx not in gs:
+                    gs.add(p_idx)
+                    used_slots += 1
+                chosen_upgrades[pair] = (ver, p_idx)
 
-    if len(upgrades) < slots and fallback_picks:
-        fallback_picks.sort()
-        remaining = slots - len(upgrades)
-        for _, dep_id, pkg, ver in fallback_picks[:remaining]:
-            upgrades.append(
-                {"deployment_id": dep_id, "package": pkg, "version": ver}
-            )
-
-    return upgrades
+    # Always add free upgrades into existing groups (net benefit >= 0), and enforce Rule 4.
+    return _fill_free_and_rule4(
+        state, day, slots, chosen_upgrades, used_groups, used_slots, elig_by_pair, pkg_cache, sk_cache
+    )
